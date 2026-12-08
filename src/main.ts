@@ -57,6 +57,21 @@ export default class GdsyncPlugin extends Plugin {
 			callback: () => void this.engine.syncNow({ awaitUploads: true, notify: true }),
 		});
 		this.addCommand({
+			id: "restore-verified-empty-conflicts",
+			name: "確認済みの空ファイルを復旧",
+			callback: async () => {
+				const notice = new Notice("GDSync: 空ファイルとDriveの対応を確認しています…", 0);
+				try {
+					const result = await this.engine.restoreVerifiedEmptyConflicts();
+				new Notice(`GDSync: 復旧 ${result.restored}件・確認待ち ${result.skipped}件`, 12000);
+				} catch (error) {
+					new Notice(`GDSync: 空ファイルの復旧を中断しました。${String(error)}`, 12000);
+				} finally {
+					notice.hide();
+				}
+			},
+		});
+		this.addCommand({
 			id: "evict-cache",
 			name: t.cmdEvictCache,
 			callback: () => void this.engine.evictCache(),

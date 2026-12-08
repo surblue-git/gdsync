@@ -19,6 +19,7 @@ import { attachmentReferences, freshLinkCache, invalidateLinkCache } from "./att
 import { MountMigration } from "./mount-migration";
 import { RootRebuild } from "./root-rebuild";
 import { md5Hex } from "./content-md5";
+import { MAX_LEDGER_BYTES, mergeWritingExLedger, WRITING_EX_LEDGER } from "./writing-ex-ledger";
 
 const MIME_BY_EXT: Record<string, string> = {
 	md: "text/markdown",
@@ -75,6 +76,37 @@ function driveAliasName(name: string, id: string): string {
 	let stem = dot > 0 ? name.slice(0, dot) : name;
 	while (new TextEncoder().encode(stem).byteLength > 150) stem = Array.from(stem).slice(0, -1).join("");
 	return `${stem} (Drive ${id.replace(/[^a-zA-Z0-9_-]/g, "_")})${ext}`;
+}
+
+/** Older scans used ordinal aliases; keep their ID binding until explicitly repaired. */
+function legacyDriveAlias(alias: string, name: string): boolean {
+	const dot = name.lastIndexOf(".");
+	const stem = dot > 0 ? name.slice(0, dot) : name;
+	const ext = dot > 0 ? name.slice(dot) : "";
+	if (!alias.startsWith(`${stem} (`) || !alias.endsWith(`)${ext}`)) return false;
+	const ordinal = alias.slice(stem.length + 2, alias.length - ext.length - 1);
+	return /^[1-9][0-9]*$/.test(ordinal);
+}
+
+function ordinalName(name: string, ordinal: number): string {
+	const dot = name.lastIndexOf(".");
+	return dot > 0 ? `${name.slice(0, dot)} (${ordinal})${name.slice(dot)}` : `${name} (${ordinal})`;
+}
+
+function isDriveAlias(candidate: string, name: string, id: string): boolean {
+	const alias = driveAliasName(name, id);
+	return candidate === alias || legacyDriveAlias(candidate, alias);
+}
+
+function utf8(data: ArrayBuffer): string | undefined {
+	try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data); }
+	catch { return undefined; }
+}
+
+function rememberLedgerBase(rel: string | null, entry: IndexEntry, data: ArrayBuffer, hash: string): void {
+	if (rel === WRITING_EX_LEDGER && data.byteLength <= MAX_LEDGER_BYTES && entry.hydratedMd5 === hash) {
+		entry.ledgerBase = utf8(data);
+	}
 }
 
 function conflictStamp(): string {
@@ -312,7 +344,12 @@ export class SyncEngine {
 				continue;
 			}
 
-			const localMd5 = md5Hex(await this.ops.readBinary(file));
+			const data = await this.ops.readBinary(file);
+			const localMd5 = md5Hex(data);
+			if (rel === WRITING_EX_LEDGER && e.fileId && !e.ledgerBase && localMd5 === e.hydratedMd5) {
+				rememberLedgerBase(rel, e, data, localMd5);
+				if (e.ledgerBase !== undefined) this.index.markDirty();
+			}
 			if (e.hydrated && e.syncState === "clean" && !e.dirty && e.fileId &&
 				localMd5 === e.hydratedMd5 && localMd5 === e.localMd5 &&
 				e.localMtime === file.stat.mtime && e.localSize === file.stat.size) continue;
@@ -586,6 +623,13 @@ export class SyncEngine {
 				const cur = queue[cursor];
 				const kids = (children.get(cur.id) || []).sort((a, b) => a.id.localeCompare(b.id));
 				const usedNames = new Set<string>();
+				const reservedNames = new Map<string, string>();
+				for (const kid of kids) {
+					const known = this.index.pathById(kid.id);
+					if (known && parentOf(known) === cur.rel && isDriveAlias(baseName(known), sanitizeName(kid.name), kid.id)) {
+						reservedNames.set(baseName(known).toLowerCase(), kid.id);
+					}
+				}
 				for (const kid of kids) {
 					if (kid.trashed) continue;
 					const isFolder = kid.mimeType === FOLDER_MIME;
@@ -599,17 +643,19 @@ export class SyncEngine {
 						const known = this.index.pathById(kid.id);
 						const alias = driveAliasName(name, kid.id);
 						const occupantId = isFolder ? this.index.getFolderId(canonical) : this.index.getFile(canonical)?.fileId;
-						if (known === joinPath(cur.rel, alias) || (occupantId && occupantId !== kid.id &&
-							kids.some(sibling => sibling.id === occupantId && sanitizeName(sibling.name) === name))) name = alias;
+						if (known && parentOf(known) === cur.rel && isDriveAlias(baseName(known), name, kid.id)) name = baseName(known);
+						else if (occupantId && occupantId !== kid.id &&
+							kids.some(sibling => sibling.id === occupantId && sanitizeName(sibling.name) === name)) name = alias;
 					}
-					// Drive は同名兄弟を許すので Vault 側は連番で一意化
-					if (usedNames.has(name.toLowerCase())) {
-						const dot = name.lastIndexOf(".");
-						const stem = dot > 0 ? name.slice(0, dot) : name;
-						const ext = dot > 0 ? name.slice(dot) : "";
+					const nameTaken = (candidate: string) => {
+						const key = candidate.toLowerCase();
+						return usedNames.has(key) || (reservedNames.has(key) && reservedNames.get(key) !== kid.id);
+					};
+					// Drive permits duplicate names, including names that resemble our aliases.
+					if (nameTaken(name)) {
 						let n = 1;
-						while (usedNames.has(`${stem} (${n})${ext}`.toLowerCase())) n++;
-						name = `${stem} (${n})${ext}`;
+						while (nameTaken(ordinalName(name, n))) n++;
+						name = ordinalName(name, n);
 					}
 					usedNames.add(name.toLowerCase());
 					const rel = joinPath(cur.rel, name);
@@ -649,6 +695,7 @@ export class SyncEngine {
 			let created = 0;
 			let failed = 0;
 			let firstError: string | null = null;
+			const alternatePaths = new Set<string>();
 			let i = 0;
 			for (const [rel, meta] of remoteFiles) {
 				await this.checkpointUI();
@@ -675,7 +722,12 @@ export class SyncEngine {
 						created++;
 					} else {
 						const localFile = this.ops.getFile(this.toVault(rel));
-						if (localFile && existing.fileId !== meta.id && await this.recoverEmptyStub(rel, meta)) continue;
+						if (existing.fileId !== meta.id) {
+							await this.applyChange({ fileId: meta.id, file: meta, removed: false });
+							const appliedPath = this.index.pathById(meta.id);
+							if (appliedPath && appliedPath !== rel) alternatePaths.add(appliedPath);
+							continue;
+						}
 						if (!localFile) {
 							if (existing.dirty) throw new Error("Missing unsent local file: " + rel);
 							// インデックスには記録があるが実体が存在しない
@@ -689,13 +741,6 @@ export class SyncEngine {
 							existing.dirty = false;
 							existing.syncState = "clean";
 							created++;
-						} else if (existing.fileId !== meta.id) {
-							existing.fileId = meta.id;
-							// A different Drive object now occupies this path. Preserve cached bytes
-							// and force conservative conflict classification.
-							existing.hydratedMd5 = undefined;
-							existing.dirty = existing.hydrated;
-							existing.syncState = existing.hydrated ? "unknown" : "clean";
 						}
 						existing.remoteMd5 = meta.md5Checksum ?? null;
 						existing.remoteModifiedTime = ts(meta.modifiedTime);
@@ -724,7 +769,7 @@ export class SyncEngine {
 			for (const rel of Object.keys(this.index.data.files)) {
 				await this.checkpointUI();
 				if (this.isExcluded(rel)) continue;
-				if (remoteFiles.has(rel)) continue;
+				if (remoteFiles.has(rel) || alternatePaths.has(rel)) continue;
 				const entry = this.index.getFile(rel)!;
 				if (entry.dirty || !entry.fileId) {
 					// ローカル編集/新規はアップロード対象として残す（fileId をクリアして新規作成へ）
@@ -853,11 +898,13 @@ export class SyncEngine {
 				this.ops.getFile(expectedPath) !== file) return false;
 			entry.hydrated = true;
 			entry.hydratedMd5 = localMd5;
+			rememberLedgerBase(this.toRel(expectedPath), entry, data, localMd5);
 			entry.remoteMd5 = localMd5;
 			entry.remoteSize = data.byteLength;
 			entry.localMd5 = localMd5;
 			entry.dirty = false;
 			entry.syncState = "clean";
+			entry.ledgerMergePending = undefined;
 			entry.lastAccess = Date.now();
 			entry.lastFreshCheck = Date.now();
 			this.rememberLocal(file, entry);
@@ -1137,6 +1184,7 @@ export class SyncEngine {
 					} catch (e) {
 						if (!stillCurrent()) return false;
 						if (e instanceof ApiError && e.status === 404) {
+							if (entry.ledgerMergePending) { this.pendingIssues.add(rel); return true; }
 							entry.creationId = undefined;
 							entry.fileId = ""; // リモートで完全削除済み → 新規作成
 						} else {
@@ -1147,6 +1195,7 @@ export class SyncEngine {
 					if (remote) {
 						ifMatch = remote.etag;
 						if (remote.trashed) {
+							if (entry.ledgerMergePending) { this.pendingIssues.add(rel); return true; }
 							entry.creationId = undefined;
 							entry.fileId = ""; // ゴミ箱行き → 新規作成で復活
 						} else if (remote.md5Checksum) {
@@ -1157,11 +1206,13 @@ export class SyncEngine {
 							if (localMd5 === remote.md5Checksum) {
 								// Both sides already contain identical bytes.
 								entry.hydratedMd5 = remote.md5Checksum;
+								rememberLedgerBase(rel, entry, data, localMd5);
 								entry.remoteMd5 = remote.md5Checksum;
 								entry.remoteModifiedTime = ts(remote.modifiedTime);
 								entry.remoteSize = num(remote.size);
 								entry.dirty = false;
 								entry.syncState = "clean";
+								entry.ledgerMergePending = undefined;
 								entry.conflictCopy = undefined;
 								this.rememberLocal(file, entry);
 								this.index.markDirty();
@@ -1170,7 +1221,12 @@ export class SyncEngine {
 								return true;
 							}
 							if (localChanged && remoteChanged) {
-								await this.resolveConflict(rel, file, entry, data, remote, revision);
+								const reconciled = await this.reconcileEquivalentOrLedger(rel, file, entry, data, remote, stillCurrent);
+								if (typeof reconciled === "boolean") {
+									if (reconciled) ok = "downloaded";
+									return reconciled;
+								}
+								await this.resolveConflict(rel, file, entry, data, remote, revision, reconciled);
 								ok = true;
 								return true;
 							}
@@ -1184,6 +1240,11 @@ export class SyncEngine {
 							}
 						}
 					}
+				}
+				if (entry.ledgerMergePending && (!entry.fileId || !ifMatch)) {
+					this.pendingIssues.add(rel);
+					this.lastError = `${rel}: Driveの版を条件付きで更新できないため、統合済み台帳の送信を保留しました。`;
+					return true;
 				}
 				const isNew = !entry.fileId;
 				const parentId = isNew
@@ -1249,6 +1310,8 @@ export class SyncEngine {
 				entry.remoteSize = num(res.size);
 				if (!res.gdsyncRecovered) {
 					entry.hydratedMd5 = res.md5Checksum;
+					entry.ledgerMergePending = undefined;
+					rememberLedgerBase(currentRel, entry, data, localMd5);
 					entry.localMd5 = localMd5;
 				}
 				// アップロード中に再編集されていたら dirty を維持して再送
@@ -1289,6 +1352,48 @@ export class SyncEngine {
 		});
 	}
 
+	/** Take Drive's representation when text is equivalent, or stage a conservative Writing Ex merge. */
+	private async reconcileEquivalentOrLedger(rel: string, file: TFile, entry: IndexEntry, local: ArrayBuffer,
+		remote: DriveItemMeta, stillCurrent: () => boolean): Promise<boolean | ArrayBuffer | undefined> {
+		const ledger = rel === WRITING_EX_LEDGER;
+		const markdown = file.extension.toLowerCase() === "md";
+		if ((!ledger && !markdown) || local.byteLength > MAX_LEDGER_BYTES || num(remote.size) > MAX_LEDGER_BYTES) return undefined;
+		const localText = utf8(local);
+		if (localText === undefined) return undefined;
+		const incoming = await this.drive.download(entry.fileId);
+		if (!stillCurrent()) return false;
+		if (incoming.byteLength !== num(remote.size) || md5Hex(incoming) !== remote.md5Checksum) return undefined;
+		const remoteText = utf8(incoming);
+		if (remoteText === undefined) return incoming;
+		const normalize = (text: string) => text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+		let merged: string | null = null;
+		if (markdown && normalize(localText) === normalize(remoteText)) merged = remoteText;
+		if (ledger) {
+			const base = entry.ledgerBase && md5Hex(new TextEncoder().encode(entry.ledgerBase).buffer) === entry.hydratedMd5
+				? entry.ledgerBase : undefined;
+			merged = mergeWritingExLedger(base, localText, remoteText);
+		}
+		if (merged === null) return incoming;
+		const data = merged === remoteText ? incoming : new TextEncoder().encode(merged).buffer;
+		const revision = entry.revision;
+		if (!await this.ops.writeContent(file, data, stillCurrent)) return false;
+		if (this.index.getFile(rel) !== entry || this.ops.getFile(this.toVault(rel)) !== file || entry.revision !== revision) return false;
+		entry.remoteMd5 = entry.hydratedMd5 = remote.md5Checksum;
+		entry.remoteModifiedTime = ts(remote.modifiedTime);
+		entry.remoteSize = incoming.byteLength;
+		if (ledger) entry.ledgerBase = remoteText;
+		entry.localMd5 = md5Hex(data);
+		entry.dirty = merged !== remoteText;
+		if (ledger) entry.ledgerMergePending = entry.dirty || undefined;
+		entry.syncState = entry.dirty ? "localChanged" : "clean";
+		entry.conflictCopy = undefined;
+		this.rememberLocal(file, entry);
+		this.index.markDirty();
+		await this.index.flush();
+		if (entry.dirty) this.queue.schedule(rel, true);
+		return true;
+	}
+
 	/** A conflict can be acknowledged without replacing either version if the bytes now agree. */
 	private async recheckConflict(rel: string, entry: IndexEntry): Promise<boolean> {
 		const file = this.ops.getFile(this.toVault(rel));
@@ -1302,13 +1407,15 @@ export class SyncEngine {
 			} catch (error) {
 				this.lastError = `${rel}: ${error instanceof Error ? error.message : String(error)}`;
 			}
-			if (remote?.md5Checksum && !remote.trashed &&
-				md5Hex(await this.ops.readBinary(file)) === remote.md5Checksum) {
+			const data = remote?.md5Checksum && !remote.trashed ? await this.ops.readBinary(file) : undefined;
+			if (data && remote?.md5Checksum && md5Hex(data) === remote.md5Checksum) {
 				this.assertTarget();
 				if (this.index.getFile(rel) === entry && this.ops.getFile(this.toVault(rel)) === file &&
 					entry.fileId === fileId && entry.syncState === "conflict" &&
 					entry.revision === revision && file.stat.mtime === mtime && !this.isExcluded(rel)) {
 					entry.localMd5 = entry.remoteMd5 = entry.hydratedMd5 = remote.md5Checksum;
+					rememberLedgerBase(rel, entry, data, remote.md5Checksum);
+					entry.ledgerMergePending = undefined;
 					entry.remoteModifiedTime = ts(remote.modifiedTime);
 					entry.remoteSize = num(remote.size);
 					entry.dirty = false;
@@ -1337,7 +1444,8 @@ export class SyncEngine {
 		entry: IndexEntry,
 		localData: ArrayBuffer,
 		remote: DriveItemMeta,
-		revision: number
+		revision: number,
+		verifiedDriveData?: ArrayBuffer
 	): Promise<void> {
 		if (!entry.conflictCopy || entry.conflictCopy.revision !== revision) {
 			const dot = file.name.lastIndexOf('.');
@@ -1399,7 +1507,7 @@ export class SyncEngine {
 			await this.index.flush();
 		}
 		if (!this.ops.getFile(this.toVault(copy.remoteRel))) {
-			const remoteData = await this.drive.download(entry.fileId);
+			const remoteData = verifiedDriveData ?? await this.drive.download(entry.fileId);
 			const remoteCopy = await this.ops.createWithContent(this.toVault(copy.remoteRel), remoteData);
 			const remoteHash = md5Hex(remoteData);
 			const remoteCopyEntry: IndexEntry = {
@@ -1677,6 +1785,146 @@ export class SyncEngine {
 		});
 	}
 
+	/** Bind an unlinked file only if its current bytes match the received Drive revision. */
+	private async linkMatchingLocalFile(rel: string, entry: IndexEntry, meta: DriveItemMeta): Promise<boolean> {
+		return this.withLock(rel, async () => {
+			const file = this.ops.getFile(this.toVault(rel));
+			if (!file || !meta.md5Checksum || file.stat.size !== num(meta.size)) return false;
+			const revision = entry.revision;
+			const mtime = file.stat.mtime;
+			const data = await this.ops.readBinary(file);
+			this.assertTarget();
+			if (this.index.getFile(rel) !== entry || entry.fileId || entry.creationId || entry.revision !== revision ||
+				this.ops.getFile(this.toVault(rel)) !== file || file.stat.mtime !== mtime) throw new Error("Local file changed during collision check: " + rel);
+			if (data.byteLength !== num(meta.size) || md5Hex(data) !== meta.md5Checksum) return false;
+			entry.fileId = meta.id;
+			entry.localMd5 = entry.hydratedMd5 = entry.remoteMd5 = meta.md5Checksum;
+			entry.remoteSize = data.byteLength;
+			entry.remoteModifiedTime = ts(meta.modifiedTime);
+			entry.hydrated = true;
+			entry.tooLarge = data.byteLength > this.plugin.settings.maxFileSizeMB * 1024 * 1024;
+			entry.dirty = false;
+			entry.syncState = "clean";
+			entry.conflictCopy = undefined;
+			this.rememberLocal(file, entry);
+			this.queue.cancel(rel);
+			this.pendingIssues.delete(rel);
+			this.index.setFile(rel, entry);
+			return true;
+		});
+	}
+
+	async restoreVerifiedEmptyConflicts(): Promise<{ restored: number; skipped: number }> {
+		this.assertTarget();
+		if (this.isBusy()) throw new Error(t.syncAlreadyRunning);
+		this.syncing = true;
+		try {
+			await this.queue.pause();
+			this.checkpoint();
+			await Promise.all(Array.from(this.locks.values()));
+			if (this.index.data.pendingOps.length || this.index.data.incoming?.length) {
+				throw new Error("構造変更と受信差分を先に同期してください。");
+			}
+			const adapter = this.plugin.app.vault.adapter;
+			const directory = this.plugin.manifest.dir;
+			const rootId = this.plugin.settings.rootFolderId;
+			const aliasesByParent = new Map<string, Array<[string, IndexEntry]>>();
+			for (const [path, entry] of Object.entries(this.index.data.files)) {
+				if (!entry.fileId || !baseName(path).includes(" (Drive ")) continue;
+				const parent = parentOf(path);
+				const aliases = aliasesByParent.get(parent) ?? [];
+				aliases.push([path, entry]);
+				aliasesByParent.set(parent, aliases);
+			}
+			const emptyMd5 = md5Hex(new ArrayBuffer(0));
+			const paths = this.index.dirtyPaths().filter(path => {
+				const entry = this.index.getFile(path);
+				return entry?.syncState === "conflict" && !entry.fileId && entry.localSize === 0 && entry.localMd5 === emptyMd5;
+			});
+			const result = { restored: 0, skipped: 0 };
+			if (!paths.length) return result;
+			const backupPath = `${directory}/empty-conflict-index-backup-${Date.now()}.json`;
+			const backup = JSON.stringify(this.index.data);
+			await adapter.write(backupPath, backup);
+			if (await adapter.read(backupPath) !== backup) throw new Error("同期インデックスのバックアップを確認できません。");
+
+			for (const rel of paths) {
+				this.checkpoint();
+				const original = this.index.getFile(rel);
+				const parent = parentOf(rel);
+				const candidates = (aliasesByParent.get(parent) ?? []).filter(([alias, entry]) => isDriveAlias(baseName(alias), baseName(rel), entry.fileId));
+				if (candidates.length !== 1) { result.skipped++; continue; }
+				const [alias, alternate] = candidates[0];
+				const { fileId, remoteSize: bytes, remoteMd5: md5 } = alternate;
+				const target = this.ops.getFile(this.toVault(rel));
+				const source = this.ops.getFile(this.toVault(alias));
+				const parentId = parent ? this.index.getFolderId(parent) : rootId;
+				if (!original?.dirty || original.syncState !== "conflict" || original.fileId || original.creationId ||
+					original.localSize !== 0 || original.localMd5 !== emptyMd5 ||
+					alternate.dirty || alternate.recoveryOnly || !md5 || !Number.isSafeInteger(bytes) || bytes <= 0 || !parentId ||
+					!target || target.stat.size !== 0 || !source || this.isExcluded(rel) || this.isExcluded(alias) ||
+					this.isFileOpen(rel) || this.isFileOpen(alias) || this.index.pathById(fileId) !== alias) {
+					result.skipped++;
+					continue;
+				}
+				const targetTime = target.stat.mtime;
+				const sourceTime = source.stat.mtime;
+				const revision = original.revision;
+				let meta: DriveItemMeta;
+				try {
+					meta = await this.drive.getMeta(fileId, "id,name,mimeType,parents,trashed,shortcutDetails,size,md5Checksum,modifiedTime");
+					const matches = await this.drive.findChildrenByName(parentId, meta.name);
+					if (matches.length !== 1 || matches[0].id !== fileId || matches[0].md5Checksum !== md5) {
+						result.skipped++;
+						continue;
+					}
+				} catch (error) {
+					if (error instanceof NetworkError) throw error;
+					result.skipped++;
+					continue;
+				}
+				const sourceBytes = await this.ops.readBinary(source);
+				const targetBytes = await this.ops.readBinary(target);
+				this.checkpoint();
+				this.assertTarget();
+				const aliasVaultPath = this.toVault(alias);
+				const aliasReferenced = !alternate.hydrated && [this.plugin.app.metadataCache.resolvedLinks, this.plugin.app.metadataCache.unresolvedLinks]
+					.some(linkMap => Object.values(linkMap ?? {}).some(links => (links[aliasVaultPath] ?? 0) > 0));
+				if (meta.id !== fileId || meta.trashed || meta.shortcutDetails || meta.mimeType.startsWith(GOOGLE_APPS_PREFIX) ||
+					(meta.parents ?? []).length !== 1 || meta.parents?.[0] !== parentId || sanitizeName(meta.name) !== baseName(rel) ||
+					num(meta.size) !== bytes || meta.md5Checksum !== md5 || targetBytes.byteLength !== 0 ||
+					(alternate.hydrated ? sourceBytes.byteLength !== bytes || md5Hex(sourceBytes) !== md5 : sourceBytes.byteLength !== 0) ||
+					aliasReferenced || this.index.getFile(rel) !== original || original.revision !== revision || original.fileId || original.creationId ||
+					this.index.getFile(alias) !== alternate || alternate.dirty || alternate.remoteMd5 !== md5 || this.index.pathById(fileId) !== alias ||
+					this.ops.getFile(this.toVault(rel)) !== target || target.stat.mtime !== targetTime || this.isFileOpen(rel) ||
+					this.ops.getFile(this.toVault(alias)) !== source || source.stat.mtime !== sourceTime || this.isFileOpen(alias)) {
+					result.skipped++;
+					continue;
+				}
+				this.index.setFile(alias, { ...alternate, fileId: "", creationId: undefined, recoveryOnly: true, recoveryPending: false });
+				this.index.setFile(rel, {
+					fileId, remoteMd5: md5, remoteSize: bytes, remoteModifiedTime: ts(meta.modifiedTime), hydrated: false,
+					dirty: false, syncState: "clean", localMtime: targetTime, localSize: 0, lastAccess: 0,
+					tooLarge: bytes > this.plugin.settings.maxFileSizeMB * 1024 * 1024,
+				});
+				try {
+					await this.index.flush();
+				} catch (error) {
+					this.index.setFile(rel, original);
+					this.index.setFile(alias, alternate);
+					throw error;
+				}
+				this.queue.cancel(rel);
+				this.pendingIssues.delete(rel);
+				result.restored++;
+			}
+			return result;
+		} finally {
+			this.syncing = false;
+			this.resumeQueue();
+		}
+	}
+
 	private async applyChange(c: DriveChange): Promise<void> {
 		if (this.index.data.pendingOps.some((op) => op.fileId === c.fileId)) throw new Error("Local structure change is pending");
 		const knownPath = this.index.pathById(c.fileId);
@@ -1743,8 +1991,10 @@ export class SyncEngine {
 			// リネーム/移動
 			let rel = knownPath;
 			let changed = false;
-			const newRel = joinPath(parentPath, sanitizeName(meta.name));
-			if (newRel !== knownPath && !this.isExcluded(newRel) && !this.index.getFile(newRel)) {
+			const name = sanitizeName(meta.name);
+			const keepAlias = parentOf(knownPath) === parentPath && isDriveAlias(baseName(knownPath), name, meta.id);
+			const newRel = keepAlias ? knownPath : joinPath(parentPath, name);
+			if (newRel !== knownPath && !this.isExcluded(newRel) && !this.index.getFile(newRel) && !this.ops.exists(this.toVault(newRel))) {
 				const f = this.ops.getFile(this.toVault(knownPath));
 				if (f) await this.ops.renameLocal(f, this.toVault(newRel));
 				this.index.renameFile(knownPath, newRel);
@@ -1783,15 +2033,40 @@ export class SyncEngine {
 			if (changed) this.status.remoteChange("updated");
 		} else {
 			if (parentPath === undefined) return;
-			let rel = joinPath(parentPath, sanitizeName(meta.name));
+			const name = sanitizeName(meta.name);
+			let rel = joinPath(parentPath, name);
 			if (this.isExcluded(rel)) return;
+			if (!this.index.getFile(rel) && this.ops.getFile(this.toVault(rel))) this.trackNewLocalFile(rel);
 			const occupied = this.index.getFile(rel);
-			if (occupied?.fileId && occupied.fileId !== meta.id) rel = joinPath(parentPath, driveAliasName(sanitizeName(meta.name), meta.id));
-			if (this.index.getFile(rel)) {
-				if (await this.recoverEmptyStub(rel, meta)) { this.status.remoteChange("updated"); return; }
-				throw new Error('File path collision: ' + rel);
+			if (occupied && !occupied.fileId && !occupied.recoveryOnly) {
+				if (occupied.creationId) throw new Error("Local Drive creation is pending: " + rel);
+				if (await this.recoverEmptyStub(rel, meta) || await this.linkMatchingLocalFile(rel, occupied, meta)) {
+					this.status.remoteChange("updated");
+					return;
+				}
+				if (this.index.getFile(rel) !== occupied || occupied.fileId || occupied.creationId) {
+					throw new Error("Local file changed during collision check: " + rel);
+				}
+				// Hold the original before accepting the alternate path. It has no verified Drive identity.
+				occupied.dirty = true;
+				occupied.syncState = "conflict";
+				this.index.markDirty();
 			}
-			if (this.ops.exists(this.toVault(rel))) throw new Error('Untracked local file: ' + rel);
+			if (occupied || this.ops.exists(this.toVault(rel))) {
+				const alias = driveAliasName(name, meta.id);
+				rel = joinPath(parentPath, alias);
+				if (this.isExcluded(rel)) return;
+				const siblingNames = new Set(this.ops.getFolder(this.toVault(parentPath))?.children.map(file => file.name.toLowerCase()));
+				if (this.index.getFile(rel) && await this.recoverEmptyStub(rel, meta)) {
+					this.status.remoteChange("updated");
+					return;
+				}
+				for (let ordinal = 1; this.index.getFile(rel) || this.index.getFolderId(rel) !== undefined ||
+					this.ops.exists(this.toVault(rel)) || siblingNames.has(baseName(rel).toLowerCase()); ordinal++) {
+					rel = joinPath(parentPath, ordinalName(alias, ordinal));
+				}
+				if (this.isExcluded(rel)) return;
+			}
 			await this.ops.createStub(this.toVault(rel));
 			this.index.setFile(rel, {
 				fileId: meta.id,

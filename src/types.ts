@@ -162,6 +162,10 @@ export interface IndexEntry {
 	lastAccess: number;
 	/** Last MD5 known to be common to both local bytes and the Drive file. */
 	hydratedMd5?: string;
+	/** Last common version of the Writing Ex v2 project ledger. */
+	ledgerBase?: string;
+	/** A locally merged ledger must use a conditional Drive update. */
+	ledgerMergePending?: boolean;
 	/** 最後に鮮度確認した時刻 */
 	lastFreshCheck?: number;
 	/** サイズ上限超過でハイドレート対象外 */

@@ -221,11 +221,46 @@ test('legacy empty orphan is backed up and restored from Drive without uploading
 	assert.equal(f.disk.get('.obsidian/plugins/gdsync/stub-recovery/remote-a_md.bin').byteLength, 0); f.close();
 });
 
-test('intentional local empty files and nonempty local edits are not silently adopted', async () => {
+test('a differing unlinked local file is held while Drive is received under an alias', async () => {
 	for (const [data, localOrigin] of [['', true], ['user content', false]]) {
 		const f = await fixture({ 'GDrive/a.md': data }); const e = legacyEmpty(f, 'a.md'); e.localOrigin = localOrigin;
-		await assert.rejects(f.engine.applyChange(remoteChange()), /File path collision/);
-		assert.equal(text(f.files.get('GDrive/a.md')), data); assert.equal(e.fileId, ''); f.close();
+		const change = remoteChange();
+		let uploads = 0;
+		f.drive.upload = async () => { uploads++; throw new Error('Must not send unlinked bytes'); };
+		f.drive.listChanges = async () => ({ changes: [change], newStartPageToken: 'next' });
+		try {
+			await f.engine.syncNow();
+			assert.equal(text(f.files.get('GDrive/a.md')), data);
+			assert.equal(e.fileId, '');
+			assert.equal(e.syncState, 'conflict');
+			assert.equal(e.dirty, true);
+			assert.equal(f.index.data.incoming.length, 0);
+			assert.ok(f.index.pathById(change.fileId).startsWith('a (Drive '));
+			assert.equal(uploads, 0);
+		} finally {
+			f.close();
+		}
+	}
+});
+
+test('a matching unlinked local file is bound in place without sending or downloading bytes', async () => {
+	const content = 'same bytes';
+	const f = await fixture({ 'GDrive/a.md': content });
+	const { md5Hex } = require('../src/content-md5.ts');
+	const change = remoteChange('a.md', { size: String(content.length), md5Checksum: md5Hex(bytes(content)) });
+	const file = f.files.get('GDrive/a.md');
+	let transfers = 0;
+	f.drive.download = f.drive.upload = async () => { transfers++; throw new Error('Unexpected file transfer'); };
+	f.drive.listChanges = async () => ({ changes: [change], newStartPageToken: 'next' });
+	try {
+		await f.engine.syncNow();
+		assert.equal(f.index.pathById(change.fileId), 'a.md');
+		assert.equal(f.index.getFile('a.md').dirty, false);
+		assert.equal(f.index.data.incoming.length, 0);
+		assert.equal(f.files.get('GDrive/a.md'), file);
+		assert.equal(transfers, 0);
+	} finally {
+		f.close();
 	}
 });
 
@@ -305,6 +340,172 @@ test('distinct Drive files with the same name survive incremental sync and a lat
 	assert.equal(f.index.pathById('remote-a.md'), 'a.md'); assert.equal(f.index.pathById('other'), 'a (Drive other).md');
 	f.drive.listAll = async () => [first.file, second.file]; await f.engine.fullScan();
 	assert.equal(f.index.pathById('remote-a.md'), 'a.md'); assert.equal(f.index.pathById('other'), 'a (Drive other).md'); f.close();
+});
+
+test('a pending Drive duplicate gets a free path when its ID-based alias is occupied', async () => {
+	const f = await fixture({
+		'GDrive/014.png': 'canonical file',
+		'GDrive/014 (Drive duplicate).png': 'existing alias',
+		'GDrive/014 (Drive duplicate) (1).PNG': 'another local file',
+	});
+	const { md5Hex } = require('../src/content-md5.ts');
+	const first = remoteChange('014.png', { mimeType: 'image/png', size: '14', md5Checksum: md5Hex(bytes('canonical file')) });
+	const duplicate = { ...first, fileId: 'duplicate', file: { ...first.file, id: 'duplicate' } };
+	const literal = { ...first, fileId: 'alias-owner', file: { ...first.file, id: 'alias-owner', name: '014 (Drive duplicate).png', md5Checksum: md5Hex(bytes('existing alias')) } };
+	const destination = '014 (Drive duplicate) (2).png';
+	f.track('014.png', { fileId: first.fileId, syncState: 'clean', hydratedMd5: first.file.md5Checksum, remoteMd5: first.file.md5Checksum });
+	f.track('014 (Drive duplicate).png', { fileId: literal.fileId, syncState: 'clean', hydratedMd5: literal.file.md5Checksum, remoteMd5: literal.file.md5Checksum });
+	f.settings.excludePatterns += '\n014 (Drive duplicate) (1).PNG';
+	f.index.data.incoming = [duplicate];
+	f.index.data.incomingErrors = { [duplicate.fileId]: 'File path collision' };
+	let uploads = 0;
+	f.drive.upload = async () => { uploads++; throw new Error('Applying an incoming collision must not upload'); };
+	try {
+		await f.engine.syncNow();
+		assert.equal(f.index.data.incoming.length, 0);
+		assert.deepEqual(f.index.data.incomingErrors, {});
+		assert.equal(f.index.pathById(duplicate.fileId), destination);
+		const stub = f.files.get('GDrive/' + destination);
+		assert.ok(stub);
+		await f.engine.applyChange(duplicate);
+		f.drive.listAll = async () => [literal.file, first.file, duplicate.file];
+		await f.engine.fullScan();
+		assert.equal(f.index.pathById(duplicate.fileId), destination);
+		assert.equal(f.files.get('GDrive/' + destination), stub);
+		assert.equal(text(f.files.get('GDrive/014.png')), 'canonical file');
+		assert.equal(text(f.files.get('GDrive/014 (Drive duplicate).png')), 'existing alias');
+		assert.equal(text(f.files.get('GDrive/014 (Drive duplicate) (1).PNG')), 'another local file');
+		assert.equal(uploads, 0);
+	} finally {
+		f.close();
+	}
+});
+
+test('verified empty conflicts restore the original paths and preserve aliases without any Drive writes', async () => {
+	const { md5Hex } = require('../src/content-md5.ts');
+	const f = await fixture({
+		'GDrive/empty.md': '', 'GDrive/empty (Drive good).md': '',
+		'GDrive/cached.md': '', 'GDrive/cached (Drive cached-id).md': 'cached contents',
+		'GDrive/edited.md': 'new local edit', 'GDrive/edited (Drive edited-id).md': '',
+		'GDrive/changed.md': '', 'GDrive/changed (Drive changed-id).md': '',
+	});
+	const hashes = new Map();
+	for (const [stem, fileId, content] of [
+		['empty', 'good', 'remote'], ['cached', 'cached-id', 'cached contents'],
+		['edited', 'edited-id', 'remote'], ['changed', 'changed-id', 'stale'],
+	]) {
+		const rel = `${stem}.md`;
+		const alias = `${stem} (Drive ${fileId}).md`;
+		const md5 = md5Hex(bytes(content));
+		legacyEmpty(f, rel).syncState = 'conflict';
+		f.track(alias, { fileId, hydrated: stem === 'cached', remoteMd5: md5, remoteSize: content.length });
+		hashes.set(fileId, { ...remoteChange(rel).file, id: fileId, size: String(content.length),
+			md5Checksum: stem === 'changed' ? md5Hex(bytes('other')) : md5 });
+	}
+	f.drive.getMeta = async id => hashes.get(id);
+	f.drive.findChildrenByName = async (_, name) => [...hashes.values()].filter(meta => meta.name === name);
+	let writes = 0;
+	for (const method of ['upload', 'trash', 'patchMeta', 'createFolder']) f.drive[method] = async () => { writes++; throw Error('Unexpected write'); };
+	try {
+		assert.deepEqual(await f.engine.restoreVerifiedEmptyConflicts(), { restored: 2, skipped: 2 });
+		assert.equal(f.index.pathById('good'), 'empty.md');
+		assert.equal(f.index.pathById('cached-id'), 'cached.md');
+		assert.equal(f.index.getFile('empty.md').dirty, false);
+		assert.equal(f.index.getFile('empty.md').hydrated, false);
+		assert.equal(f.index.getFile('cached (Drive cached-id).md').recoveryOnly, true);
+		assert.equal(text(f.files.get('GDrive/cached (Drive cached-id).md')), 'cached contents');
+		assert.equal(text(f.files.get('GDrive/edited.md')), 'new local edit');
+		assert.equal(f.index.getFile('edited.md').dirty, true);
+		assert.equal(f.index.getFile('changed.md').dirty, true);
+		assert.ok([...f.disk.keys()].some(key => key.includes('empty-conflict-index-backup-')));
+		assert.deepEqual(await f.engine.restoreVerifiedEmptyConflicts(), { restored: 0, skipped: 2 });
+		assert.equal(writes, 0);
+	} finally {
+		f.close();
+	}
+});
+
+test('Markdown versions differing only in BOM and line endings do not create conflict copies', async () => {
+	const { md5Hex } = require('../src/content-md5.ts');
+	const local = '\uFEFFone\ntwo\n';
+	const remote = 'one\r\ntwo\r\n';
+	const f = await fixture({ 'GDrive/a.md': local });
+	const remoteHash = md5Hex(bytes(remote));
+	const e = f.track('a.md', { dirty: true });
+	f.drive.getMeta = async () => ({ id: e.fileId, size: String(remote.length), md5Checksum: remoteHash });
+	f.drive.download = async () => bytes(remote);
+	let uploads = 0;
+	f.drive.upload = async () => { uploads++; throw Error('Must not upload'); };
+	try {
+		await f.engine.syncNow();
+		assert.equal(uploads, 0);
+		assert.equal(e.dirty, false);
+		assert.equal(e.hydratedMd5, remoteHash);
+		assert.deepEqual([...f.files.keys()].filter(p => p.endsWith('.md')), ['GDrive/a.md']);
+		assert.deepEqual(f.files.get('GDrive/a.md').data, bytes(remote));
+	} finally { f.close(); }
+});
+
+for (const [platform, isMobile] of [['Windows', false], ['Android', true]]) test(`${platform}: Writing Ex additions are merged and uploaded with a Drive revision guard`, async () => {
+	const { md5Hex } = require('../src/content-md5.ts');
+	const { WRITING_EX_LEDGER } = require('../src/writing-ex-ledger.ts');
+	const path = 'GDrive/' + WRITING_EX_LEDGER;
+	const project = id => ({ id, name: id, status: 'active', files: [] });
+	const make = ids => JSON.stringify({ version: 2, projects: ids.map(project), serials: [], deletedProjects: [], deletedSerials: [] });
+	const base = make(['shared']);
+	const f = await fixture({ [path]: base });
+	obsidian.Plugin = class {}; obsidian.Modal = class {}; obsidian.FuzzySuggestModal = class {}; obsidian.PluginSettingTab = class {};
+	const Plugin = require('../src/main.ts').default;
+	const previousPlatform = { ...obsidian.Platform };
+	const baseHash = md5Hex(bytes(base));
+	const e = f.track(WRITING_EX_LEDGER, { syncState: 'clean', hydratedMd5: baseHash, remoteMd5: baseHash, localMd5: baseHash });
+	let remote = base;
+	let etag;
+	f.drive.getMeta = async () => ({ id: e.fileId, size: String(remote.length), md5Checksum: md5Hex(bytes(remote)), etag });
+	f.drive.download = async () => bytes(remote);
+	const uploads = [];
+	f.drive.upload = async request => {
+		uploads.push(request);
+		remote = new TextDecoder().decode(request.data);
+		return { id: request.fileId, size: String(remote.length), md5Checksum: md5Hex(request.data) };
+	};
+	try {
+		obsidian.Platform.isMobile = isMobile;
+		obsidian.Platform.isAndroidApp = isMobile;
+		f.plugin.isActive = Plugin.prototype.isActive.bind(f.plugin);
+		// Updating on a Drive for Desktop vault does not activate a second sync engine.
+		assert.equal(f.plugin.isActive(), isMobile);
+		f.settings.enableOnDesktop = !isMobile;
+		await f.engine.syncNow();
+		assert.equal(e.ledgerBase, base);
+		f.put(path, make(['shared', 'laptop']));
+		remote = make(['shared', 'desktop']);
+		await f.engine.syncNow();
+		await f.engine.syncNow();
+		assert.equal(uploads.length, 0);
+		assert.equal(e.ledgerMergePending, true);
+		assert.deepEqual(JSON.parse(text(f.files.get(path))).projects.map(p => p.id), ['shared', 'desktop', 'laptop']);
+		etag = 'current-revision';
+		await f.engine.syncNow();
+		assert.equal(uploads.length, 1);
+		assert.equal(uploads[0].ifMatch, 'current-revision');
+		assert.deepEqual(JSON.parse(remote).projects.map(p => p.id), ['shared', 'desktop', 'laptop']);
+		assert.equal(text(f.files.get(path)), remote);
+		assert.equal(e.dirty, false);
+		assert.equal(f.index.dirtyPaths().length, 0);
+	} finally { obsidian.Platform = previousPlatform; f.close(); }
+});
+
+test('Writing Ex keeps conflicting edits and explicit deletion races for review', () => {
+	const { mergeWritingExLedger } = require('../src/writing-ex-ledger.ts');
+	const project = name => ({ id: 'p', name, status: 'active', files: [] });
+	const make = (items, deletedProjects = []) => JSON.stringify({ version: 2, projects: items, serials: [], deletedProjects, deletedSerials: [] });
+	const base = make([project('base')]);
+	const edit = make([project('left')]);
+	assert.equal(mergeWritingExLedger(base, edit, make([project('right')])), null);
+	assert.equal(mergeWritingExLedger(base, edit, make([], ['p'])), null);
+	assert.equal(mergeWritingExLedger(undefined, edit, base), null);
+	assert.deepEqual(JSON.parse(mergeWritingExLedger(base, base, make([], ['p']))).deletedProjects, ['p']);
 });
 
 test('same-name Drive folders retain separate children and identities', async () => {
@@ -485,7 +686,12 @@ test('full scan never turns an untracked local file into an empty stub', async (
 	f.drive.listAll = async () => [{ id: 'remote-a', name: 'a.md', mimeType: 'text/markdown', parents: ['root'], size: '10', md5Checksum: 'remote-hash' }];
 	await f.engine.fullScan();
 	assert.equal(text(f.files.get('GDrive/a.md')), 'unsent local contents');
-	assert.equal(f.index.getFile('a.md').dirty, true); assert.equal(f.index.getFile('a.md').hydrated, true); f.close();
+	assert.equal(f.index.getFile('a.md').dirty, true);
+	assert.equal(f.index.getFile('a.md').hydrated, true);
+	assert.equal(f.index.getFile('a.md').fileId, '');
+	assert.equal(f.index.pathById('remote-a'), 'a (Drive remote-a).md');
+	assert.ok(f.files.has('GDrive/a (Drive remote-a).md'));
+	f.close();
 });
 
 test('concurrent uploads share one folder creation with a persisted ID', async () => {
@@ -1018,18 +1224,18 @@ test('root rebuild skips the Vault root and invalid cleanup paths when resuming 
 	f.close();
 });
 
-test('device reset clears a stuck path collision and rebuilds the same mirror from Drive', async () => {
+test('device reset clears a pending Drive creation collision and rebuilds the same mirror from Drive', async () => {
 	const f = await fixture({
 		'GDrive/a.md': 'unsent edit',
 		'GDrive/private/local.md': 'excluded',
 		'outside.md': 'outside mirror',
 	});
 	f.settings.excludePatterns += '\nprivate/';
-	f.track('a.md', { fileId: '', dirty: true });
+	f.track('a.md', { fileId: '', dirty: true, creationId: 'pending-create' });
 	const change = remoteChange();
 	f.index.data.incoming = [change];
 	f.index.data.pendingOps = [{ kind: 'trashRemote', fileId: 'unrelated' }];
-	await assert.rejects(f.engine.applyChange(change), /File path collision/);
+	await assert.rejects(f.engine.applyChange(change), /Local Drive creation is pending/);
 	const driveCalls = [];
 	for (const name of Object.keys(f.drive)) {
 		f.drive[name] = async () => { driveCalls.push(name); throw Error(name); };

@@ -103,12 +103,11 @@ export class VaultOps {
 		}
 	}
 
-	/** 0バイトのスタブファイルを作成。既に存在すれば何もしない */
+	/** Create a stub only at a free path. A pre-existing file may contain an unsent edit. */
 	async createStub(path: string): Promise<void> {
 		const norm = normalizePath(path);
 		const existing = this.app.vault.getAbstractFileByPath(norm);
-		if (existing instanceof TFile) return;
-		if (existing) throw new Error(`File path is occupied by a folder: ${norm}`);
+		if (existing) throw new Error(`Stub destination is already occupied: ${norm}`);
 		const parent = norm.includes("/")
 			? norm.slice(0, norm.lastIndexOf("/"))
 			: "";
@@ -122,9 +121,7 @@ export class VaultOps {
 				await this.app.vault.createBinary(norm, new ArrayBuffer(0));
 			}
 		} catch (e) {
-			// 大文字小文字を区別しないFS 等で「既に存在する」場合はスタブ済みとみなす
 			this.suppressor.consume(norm);
-			if (this.app.vault.getAbstractFileByPath(norm) instanceof TFile) return;
 			throw e;
 		}
 	}
