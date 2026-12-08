@@ -6,7 +6,7 @@ const Module = require('node:module');
 const ts = require('typescript');
 const { webcrypto } = require('node:crypto');
 global.crypto = webcrypto;
-global.window = { localStorage: { getItem: () => 'en' }, setTimeout: (...args) => { const timer = setTimeout(...args); timer.unref(); return timer; }, clearTimeout };
+global.window = { localStorage: { getItem: () => 'en' }, setTimeout, clearTimeout };
 
 class TFile {
 	constructor(path, text = '') { this.path = path; this.data = bytes(text); this.stat = { mtime: 1, size: this.data.byteLength }; }
