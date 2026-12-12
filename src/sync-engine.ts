@@ -18,7 +18,7 @@ import { mountBase, relativePath, vaultPath, protectedPath } from "./sync-paths"
 import { attachmentReferences, freshLinkCache, invalidateLinkCache } from "./attachment-links";
 import { MountMigration } from "./mount-migration";
 import { RootRebuild } from "./root-rebuild";
-import { md5Hex } from "./content-md5";
+import { md5Hex, md5HexCooperative } from "./content-md5";
 import { MAX_LEDGER_BYTES, mergeWritingExLedger, WRITING_EX_LEDGER } from "./writing-ex-ledger";
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -121,6 +121,8 @@ function yieldToUI(): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+const FULL_LOCAL_CHECK_INTERVAL_MS = 10 * 60 * 1000;
+
 class SyncPausedError extends Error {}
 
 export class SyncEngine {
@@ -144,10 +146,40 @@ export class SyncEngine {
 	private parentMetas = new Map<string, Promise<DriveItemMeta>>();
 	private parentPaths = new Map<string, string | undefined>();
 	private yieldAt = 0;
+	private lastFullLocalCheck: number | undefined;
+	private lastProgressAt = 0;
+	private metrics: {
+		start: number; reason: string; phases: Record<string, number>;
+		files: number; bytes: number; hashMs: number; pages: number;
+		firstRequestMs?: number; firstTransferMs?: number;
+	} | undefined;
+	private phaseStarted = 0;
+	private phase = "";
+	private recentTimings: string[] = [];
 
 	private setStep(text: string): void {
+		this.finishPhase();
+		this.phase = text;
+		this.phaseStarted = performance.now();
+		this.lastProgressAt = this.phaseStarted;
 		this.step = text;
 		this.stepAt = Date.now();
+		this.status.setSyncStep(text);
+	}
+
+	private updateStep(text: string, complete = false): void {
+		const now = performance.now();
+		if (!complete && now - this.lastProgressAt < 200) return;
+		this.lastProgressAt = now;
+		this.step = text;
+		this.status.setSyncStep(text);
+	}
+
+	private finishPhase(): void {
+		if (this.metrics && this.phase) {
+			const phases = this.metrics.phases;
+			phases[this.phase] = (phases[this.phase] ?? 0) + performance.now() - this.phaseStarted;
+		}
 	}
 
 	getDiagnostics(): string[] {
@@ -165,6 +197,7 @@ export class SyncEngine {
 			...(conflicts.length ? [t.syncConflictDetails(conflicts.length), ...conflicts.slice(0, 8)] : []),
 			...(this.lastError ? [this.lastError] : []),
 			...Object.values(this.index.data.incomingErrors ?? {}).slice(0, 8),
+			...this.recentTimings,
 		];
 	}
 
@@ -175,6 +208,13 @@ export class SyncEngine {
 		private ops: VaultOps,
 		private status: StatusDisplay
 	) {
+		this.drive.onRequest = (transfer) => {
+			const metrics = this.metrics;
+			if (!metrics) return;
+			const elapsed = performance.now() - metrics.start;
+			metrics.firstRequestMs ??= elapsed;
+			if (transfer) metrics.firstTransferMs ??= elapsed;
+		};
 		this.queue = new UploadQueue(
 			(path) => this.performUpload(path),
 			() => this.plugin.settings.uploadDebounceSec * 1000
@@ -189,6 +229,7 @@ export class SyncEngine {
 		if (this.migrationRunning) throw new Error(t.syncAlreadyRunning);
 		if (!paused && this.isBusy()) throw new Error(t.syncStopping);
 		this.plugin.settings.syncPaused = paused;
+		this.lastFullLocalCheck = undefined;
 		if (paused) void this.queue.pause();
 		await this.plugin.saveSettings();
 		if (!paused) this.resumeQueue();
@@ -329,11 +370,23 @@ export class SyncEngine {
 	 * Detect edits made while the app was closed. Stat values are only hints: the
 	 * content hash is authoritative so same-size edits with a preserved mtime are safe.
 	 */
-	private async reconcileLocal(): Promise<void> {
+	private fileGuard(rel: string, file: TFile, entry: IndexEntry): () => boolean {
+		const { mtime, size } = file.stat;
+		const { path } = file;
+		const { revision, fileId, dirty } = entry;
+		return () => this.index.getFile(rel) === entry && entry.fileId === fileId &&
+			entry.revision === revision && entry.dirty === dirty &&
+			file.path === path && this.ops.getFile(path) === file &&
+			file.stat.mtime === mtime && file.stat.size === size;
+	}
+
+	private async reconcileLocal(full = true): Promise<void> {
+		const files = this.plugin.app.vault.getFiles();
 		let checked = 0;
-		for (const file of this.plugin.app.vault.getFiles()) {
-			if (++checked % 50 === 0) await yieldToUI();
+		this.setStep(t.syncReconciling);
+		for (const file of files) {
 			await this.checkpointUI();
+			this.updateStep(t.syncCheckProgress(++checked, files.length));
 			const rel = this.toRel(file.path);
 			if (!rel || this.isExcluded(rel)) continue;
 			const e = this.index.getFile(rel);
@@ -344,8 +397,21 @@ export class SyncEngine {
 				continue;
 			}
 
+			if (!full && e.hydrated && e.syncState === "clean" && !e.dirty && e.fileId &&
+				e.hydratedMd5 && e.localMd5 === e.hydratedMd5 &&
+				e.localMtime === file.stat.mtime && e.localSize === file.stat.size &&
+				(rel !== WRITING_EX_LEDGER || e.ledgerBase)) continue;
+			const current = this.fileGuard(rel, file, e);
 			const data = await this.ops.readBinary(file);
-			const localMd5 = md5Hex(data);
+			const started = performance.now();
+			const localMd5 = await md5HexCooperative(data, () => this.checkpointUI());
+			if (this.metrics) {
+				this.metrics.files++;
+				this.metrics.bytes += data.byteLength;
+				this.metrics.hashMs += performance.now() - started;
+			}
+			this.checkpoint();
+			if (!current()) throw new Error(t.syncLocalChanged(rel));
 			if (rel === WRITING_EX_LEDGER && e.fileId && !e.ledgerBase && localMd5 === e.hydratedMd5) {
 				rememberLedgerBase(rel, e, data, localMd5);
 				if (e.ledgerBase !== undefined) this.index.markDirty();
@@ -382,7 +448,19 @@ export class SyncEngine {
 			if (changedSinceObservation) e.revision = (e.revision ?? 0) + 1;
 			this.index.markDirty();
 		}
-		await this.index.flush();
+		this.updateStep(t.syncCheckProgress(files.length, files.length), true);
+		await this.flushIndex();
+	}
+
+	private async flushIndex(): Promise<void> {
+		const started = performance.now();
+		try { await this.index.flush(); }
+		finally {
+			if (this.metrics) {
+				const phases = this.metrics.phases;
+				phases.indexFlush = (phases.indexFlush ?? 0) + performance.now() - started;
+			}
+		}
 	}
 
 	private isExcluded(rel: string): boolean {
@@ -590,6 +668,7 @@ export class SyncEngine {
 			}
 			// An invalid root must not populate an otherwise empty local checkpoint.
 			await this.reconcileLocal();
+			this.setStep(t.syncScanning);
 			this.status.progress(t.listingDriveFiles);
 			// リスト取得前にトークンを確保 → スキャン中の変更を取りこぼさない
 			const startToken = await this.drive.getStartPageToken();
@@ -777,9 +856,7 @@ export class SyncEngine {
 					this.index.setFile(rel, entry);
 					continue;
 				}
-				const f = this.ops.getFile(this.toVault(rel));
-				if (f) await this.ops.deleteLocal(f);
-				this.index.deleteFile(rel);
+				await this.removeRemoteFileLocally(rel);
 			}
 			for (const rel of Object.keys(this.index.data.folders)) {
 				await this.checkpointUI();
@@ -817,6 +894,7 @@ export class SyncEngine {
 			this.status.endProgress();
 			if (e instanceof SyncPausedError) return;
 			this.pendingIssues.add("scan");
+			if (internal) throw e;
 			this.notifyError(t.scanFailed, e);
 		} finally {
 			if (this.paused) await this.index.flush();
@@ -876,6 +954,9 @@ export class SyncEngine {
 
 	/** 実体をダウンロードしてファイルへ書き込む。呼び出し側でロック取得済みであること */
 	private async downloadInto(file: TFile, entry: IndexEntry, expectedDirty = false): Promise<boolean> {
+		const rel = this.toRel(file.path);
+		if (!rel) return false;
+		const current = this.fileGuard(rel, file, entry);
 		const revision = entry.revision ?? 0;
 		const expectedMtime = file.stat.mtime;
 		const expectedPath = file.path;
@@ -892,7 +973,8 @@ export class SyncEngine {
 			const data = await this.drive.download(entry.fileId);
 			const localMd5 = md5Hex(data);
 			const unchanged = () => (entry.revision ?? 0) === revision &&
-				file.path === expectedPath && file.stat.mtime === expectedMtime && entry.dirty === expectedDirty;
+				file.path === expectedPath && file.stat.mtime === expectedMtime && entry.dirty === expectedDirty && current();
+			if (!unchanged() || !await this.verifyLocalBaseline(rel, file, entry, expectedDirty)) return false;
 			if (!await this.ops.writeContent(file, data, unchanged)) return false;
 			if ((entry.revision ?? 0) !== revision || file.path !== expectedPath ||
 				this.ops.getFile(expectedPath) !== file) return false;
@@ -1605,7 +1687,7 @@ export class SyncEngine {
 	}
 	private async performPendingOps(): Promise<void> {
 		this.assertTarget();
-		await this.index.flush();
+		await this.flushIndex();
 		await Promise.all(Array.from(this.locks.values()));
 		try {
 			while (this.index.data.pendingOps.length > 0) {
@@ -1640,7 +1722,7 @@ export class SyncEngine {
 				}
 			}
 		} finally {
-			await this.index.flush();
+			await this.flushIndex();
 		}
 	}
 
@@ -1650,9 +1732,12 @@ export class SyncEngine {
 		this.networkFailed = false;
 		const token = this.index.data.changesPageToken;
 		if (!token) return; // フルスキャン前
+		this.setStep(t.syncReceiving);
 		let result;
 		try {
-			result = await this.drive.listChanges(token, () => this.checkpoint());
+			result = await this.drive.listChanges(token, () => this.checkpoint(), () => {
+				if (this.metrics) this.metrics.pages++;
+			});
 		} catch (e) {
 			if (e instanceof ApiError && [400, 404, 410].includes(e.status)) {
 				new Notice(t.changeTokenExpired);
@@ -1670,7 +1755,7 @@ export class SyncEngine {
 		this.index.data.incoming = Array.from(latest.values());
 		this.index.data.changesPageToken = result.newStartPageToken;
 		this.index.markDirty();
-		await this.index.flush(); // Durable receipt BEFORE advancing through application.
+		await this.flushIndex(); // Durable receipt BEFORE advancing through application.
 		const changes = [...this.index.data.incoming].sort((a, b) =>
 			Number(b.file?.mimeType === FOLDER_MIME) - Number(a.file?.mimeType === FOLDER_MIME));
 		for (const c of changes) if (c.file?.mimeType === FOLDER_MIME && !c.removed && !c.file.trashed)
@@ -1679,9 +1764,10 @@ export class SyncEngine {
 		const retained = new Set(changes.map(c => c.fileId));
 		for (const id of Object.keys(errors)) if (!retained.has(id)) delete errors[id];
 		let n = 0;
+		if (changes.length) this.setStep(t.syncApplyChanges);
 		for (const c of changes) {
 			this.checkpoint();
-			this.setStep(t.syncApplying(++n, changes.length, c.file?.name ?? c.fileId));
+			this.updateStep(t.syncApplying(++n, changes.length), n === changes.length);
 			try {
 				await this.applyChange(c);
 				this.index.data.incoming = this.index.data.incoming!.filter((item) => item !== c);
@@ -1693,10 +1779,10 @@ export class SyncEngine {
 				console.error('gdsync: incoming change retained', c.fileId, e);
 				if (e instanceof NetworkError || this.networkFailed) break;
 			}
-			if (n % 25 === 0) { this.index.markDirty(); await this.index.flush(); await yieldToUI(); }
+			if (n % 25 === 0) { this.index.markDirty(); await this.flushIndex(); await yieldToUI(); }
 		}
 		this.index.markDirty();
-		await this.index.flush();
+		await this.flushIndex();
 	}
 
 	/** 親フォルダID → ベース相対パス（ツリー外なら undefined） */
@@ -2087,21 +2173,54 @@ export class SyncEngine {
 		}
 	}
 
+	/** Verify bytes before replacing or discarding an otherwise clean local file. */
+	private async verifyLocalBaseline(rel: string, file: TFile, entry: IndexEntry, expectedDirty = false): Promise<boolean> {
+		if (entry.dirty !== expectedDirty) return false;
+		const current = this.fileGuard(rel, file, entry);
+		if (!current()) throw new Error(t.syncLocalChanged(rel));
+		const data = await this.ops.readBinary(file);
+		const hash = await md5HexCooperative(data, () => this.checkpointUI());
+		if (!current()) throw new Error(t.syncLocalChanged(rel));
+		if (entry.hydrated ? hash === entry.hydratedMd5 : data.byteLength === 0) return true;
+		entry.hydrated = true;
+		entry.localMd5 = hash;
+		entry.dirty = true;
+		entry.syncState = entry.hydratedMd5 ? "localChanged" : "unknown";
+		entry.revision = (entry.revision ?? 0) + 1;
+		this.rememberLocal(file, entry);
+		this.index.markDirty();
+		if (!entry.recoveryOnly) this.queue.schedule(rel);
+		return false;
+	}
+
 	/** リモートで削除されたファイルをローカルへ反映（dirty なら残して新規化） */
-	private async removeRemoteFileLocally(rel: string): Promise<void> {
+	private async removeRemoteFileLocally(rel: string): Promise<boolean> {
 		const entry = this.index.getFile(rel);
-		if (!entry) return;
-		if (entry.dirty) {
-			// ローカル編集を保護: 次回アップロードで新規作成される
-			entry.fileId = "";
-			entry.creationId = undefined;
-			entry.syncState = "localChanged";
-			this.index.setFile(rel, entry);
-			return;
-		}
-		const f = this.ops.getFile(this.toVault(rel));
-		if (f) await this.ops.deleteLocal(f);
-		this.index.deleteFile(rel);
+		if (!entry) return false;
+		const fileId = entry.fileId;
+		return this.withLock(rel, async () => {
+			this.checkpoint();
+			if (this.index.getFile(rel) !== entry || entry.fileId !== fileId) throw new Error(t.syncLocalChanged(rel));
+			if (entry.recoveryOnly) return true;
+			const file = this.ops.getFile(this.toVault(rel));
+			const current = file && this.fileGuard(rel, file, entry);
+			const clean = !entry.dirty && (!file || await this.verifyLocalBaseline(rel, file, entry));
+			if (!clean) {
+				// ローカル編集を保護: 次回アップロードで新規作成される
+				entry.fileId = "";
+				entry.creationId = undefined;
+				entry.syncState = "localChanged";
+				this.index.setFile(rel, entry);
+				return true;
+			}
+			if (file) {
+				this.checkpoint();
+				if (!current?.()) throw new Error(t.syncLocalChanged(rel));
+				await this.ops.deleteLocal(file);
+			}
+			if (this.index.getFile(rel) === entry) this.index.deleteFile(rel);
+			return false;
+		});
 	}
 
 	/** リモートで削除されたフォルダをローカルへ反映（dirty ファイルは保護） */
@@ -2109,18 +2228,8 @@ export class SyncEngine {
 		const { files, folders } = this.index.pathsUnder(rel);
 		const keptFiles: string[] = [];
 		for (const f of files) {
-			const e = this.index.getFile(f)!;
-			if (e.dirty) {
-				e.fileId = "";
-				e.creationId = undefined;
-				e.syncState = "localChanged";
-				this.index.setFile(f, e);
-				keptFiles.push(f);
-			} else {
-				const file = this.ops.getFile(this.toVault(f));
-				if (file) await this.ops.deleteLocal(file);
-				this.index.deleteFile(f);
-			}
+			await this.checkpointUI();
+			if (await this.removeRemoteFileLocally(f)) keptFiles.push(f);
 		}
 		// dirty ファイルの祖先フォルダは「未作成」として残し、それ以外は除去
 		const needed = new Set<string>();
@@ -2131,15 +2240,16 @@ export class SyncEngine {
 				p = parentOf(p);
 			}
 		}
-		for (const fo of folders) {
-			if (needed.has(fo)) this.index.setFolder(fo, "");
-			else this.index.deleteFolder(fo);
-		}
 		if (keptFiles.length === 0) {
 			for (const path of folders.sort((a, b) => b.length - a.length)) {
+				this.checkpoint();
 				const folder = this.ops.getFolder(this.toVault(path));
 				if (folder && folder.children.length === 0) await this.ops.deleteLocal(folder);
 			}
+		}
+		for (const fo of folders) {
+			if (needed.has(fo)) this.index.setFolder(fo, "");
+			else this.index.deleteFolder(fo);
 		}
 	}
 
@@ -2149,17 +2259,27 @@ export class SyncEngine {
 	 * Each cycle attempts its current work once; failed retries continue in the queue.
 	 * Automatic cycles stay quiet; manual cycles show the same pending/success result.
 	 */
-	async syncNow(opts?: { awaitUploads?: boolean; notify?: boolean }): Promise<void> {
+	async syncNow(opts?: {
+		awaitUploads?: boolean;
+		notify?: boolean;
+		reason?: "startup" | "resume";
+		fullLocalCheck?: boolean;
+	}): Promise<void> {
 		if (this.paused) { if (opts?.notify) new Notice(t.syncPaused); return; }
+		if (opts?.reason || opts?.fullLocalCheck) this.lastFullLocalCheck = undefined;
 		if (this.scanning || this.syncing || this.migrating || this.migrationRunning) {
 			if (opts?.notify) new Notice(this.getDiagnostics().join("\n"), 12000);
 			return;
 		}
 		this.syncing = true;
 		this.pendingIssues.clear();
+		this.metrics = {
+			start: performance.now(), reason: opts?.reason ?? (opts?.notify ? "manual" : "automatic"),
+			phases: {}, files: 0, bytes: 0, hashMs: 0, pages: 0,
+		};
 		let failed = false;
 		try {
-			this.status.beginSync();
+			this.status.beginSync(opts?.notify);
 			this.assertTarget();
 			this.lastError = "";
 			this.setStep(t.syncWaiting);
@@ -2170,18 +2290,21 @@ export class SyncEngine {
 			if (!this.index.data.changesPageToken) await this.fullScan(true);
 			this.checkpoint();
 			if (!this.index.data.changesPageToken) throw new Error(t.syncNotReady);
-			this.setStep(t.syncReconciling);
-			await this.reconcileLocal();
+			const now = performance.now();
+			const full = this.lastFullLocalCheck === undefined ||
+				now - this.lastFullLocalCheck >= FULL_LOCAL_CHECK_INTERVAL_MS;
+			if (full) this.lastFullLocalCheck = now;
+			await this.reconcileLocal(full);
 			this.checkpoint();
 			this.setStep(t.syncSending);
 			await this.flushPendingOps();
 			this.checkpoint();
 			await this.tryEnsureRemoteFolders();
 			this.checkpoint();
-			this.setStep(t.syncReceiving);
 			await this.pullChanges();
 			this.checkpoint();
 			if (this.networkFailed) throw new NetworkError(this.lastError);
+			this.setStep(t.syncReadingEmbeds);
 			this.openAttachments.clear();
 			const openNotes: TFile[] = [];
 			this.plugin.app.workspace.iterateAllLeaves((leaf) => {
@@ -2198,15 +2321,32 @@ export class SyncEngine {
 			await this.flushPendingOps();
 			this.checkpoint();
 			this.setStep(t.syncSaving);
-			await this.index.flush();
+			await this.flushIndex();
 		} catch (e) {
+			this.lastFullLocalCheck = undefined;
 			failed = true;
 			this.lastError = e instanceof Error ? e.message : String(e);
 			if (e instanceof SyncPausedError) { /* Stopped at a durable boundary. */ }
 			else if (e instanceof NetworkError) this.status.setOffline();
 			else this.notifyError(t.syncFailed, e);
 		} finally {
-			if (this.paused) await this.index.flush();
+			if (this.paused) {
+				try { await this.flushIndex(); }
+				catch (e) { failed = true; this.notifyError(t.syncFailed, e); }
+			}
+			this.finishPhase();
+			this.phase = "";
+			const metrics = this.metrics;
+			this.metrics = undefined;
+			const duration = performance.now() - metrics.start;
+			const ms = (value?: number) => value === undefined ? "—" : `${Math.round(value)}ms`;
+			const stages = Object.entries(metrics.phases).map(([key, value]) => `${key} ${ms(value)}`);
+			this.recentTimings.unshift(
+				`${metrics.reason} ${ms(duration)} [${stages.join(" / ")}] · ` +
+				`read ${metrics.files} / ${metrics.bytes} B · hash ${ms(metrics.hashMs)} · ` +
+				`pages ${metrics.pages} · Drive ${ms(metrics.firstRequestMs)} · transfer ${ms(metrics.firstTransferMs)}`
+			);
+			this.recentTimings.length = Math.min(this.recentTimings.length, 3);
 			this.syncing = false;
 			this.step = "";
 			this.resumeQueue();
@@ -2214,8 +2354,8 @@ export class SyncEngine {
 			const ops = this.index.data.pendingOps.length + Object.values(this.index.data.folders).filter(id => !id).length;
 			const incoming = this.index.data.incoming?.length ?? 0;
 			const summary = this.status.endSync({ pending, ops, incoming, failed: this.paused || failed || this.pendingIssues.size > 0 });
-			this.syncing = false;
-			if (opts?.notify) new Notice('GDSync: ' + (summary ?? t.syncNoChanges), 6000);
+			if (opts?.notify) new Notice(
+				`GDSync: ${summary ?? t.syncNoChanges}（${t.syncDuration((duration / 1000).toFixed(1))}）`, 6000);
 		}
 	}
 
@@ -2251,11 +2391,11 @@ export class SyncEngine {
 		for (const { rel, entry } of evictSet) {
 			if (this.paused) { await this.index.flush(); return; }
 			await this.withLock(rel, async () => {
-				if (!entry.hydrated || entry.dirty) return;
+				if (!entry.hydrated || entry.dirty || entry.recoveryOnly) return;
 				const f = this.ops.getFile(this.toVault(rel));
 				if (!f) return;
-				const revision = entry.revision ?? 0;
-				if (!await this.ops.truncateToStub(f, () => !entry.dirty && (entry.revision ?? 0) === revision)) return;
+				const current = this.fileGuard(rel, f, entry);
+				if (!await this.verifyLocalBaseline(rel, f, entry) || !await this.ops.truncateToStub(f, current)) return;
 				this.rememberLocal(f, entry);
 				entry.hydrated = false;
 				entry.hydratedMd5 = undefined;

@@ -3,31 +3,53 @@
  * It is not used for authentication or any other security decision.
  */
 export function md5Hex(data: ArrayBuffer): string {
-	const input = new Uint8Array(data);
-	const paddedLength = (((input.length + 8) >>> 6) + 1) * 64;
-	const padded = new Uint8Array(paddedLength);
-	padded.set(input);
-	padded[input.length] = 0x80;
-	const view = new DataView(padded.buffer);
-	const bitLength = input.length * 8;
-	view.setUint32(paddedLength - 8, bitLength >>> 0, true);
-	view.setUint32(paddedLength - 4, Math.floor(bitLength / 0x100000000), true);
+	const work = md5Blocks(data);
+	for (;;) {
+		const step = work.next();
+		if (step.done) return step.value;
+	}
+}
+
+export async function md5HexCooperative(data: ArrayBuffer, checkpoint: () => Promise<void>): Promise<string> {
+	const work = md5Blocks(data);
+	for (;;) {
+		const step = work.next();
+		if (step.done) return step.value;
+		await checkpoint();
+	}
+}
+
+const shifts = [
+		7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+		5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+		4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+		6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const constants = Array.from({ length: 64 }, (_, i) =>
+	Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0
+);
+
+function* md5Blocks(data: ArrayBuffer): Generator<void, string> {
+	const input = new DataView(data);
+	const tailStart = Math.floor(data.byteLength / 64) * 64;
+	const remainder = data.byteLength - tailStart;
+	const tail = new Uint8Array(remainder < 56 ? 64 : 128);
+	tail.set(new Uint8Array(data, tailStart));
+	tail[remainder] = 0x80;
+	const tailView = new DataView(tail.buffer);
+	const bitLength = data.byteLength * 8;
+	tailView.setUint32(tail.length - 8, bitLength >>> 0, true);
+	tailView.setUint32(tail.length - 4, Math.floor(bitLength / 0x100000000), true);
+	const paddedLength = tailStart + tail.length;
 
 	let a0 = 0x67452301;
 	let b0 = 0xefcdab89;
 	let c0 = 0x98badcfe;
 	let d0 = 0x10325476;
-	const shifts = [
-		7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-		5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-		4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-		6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-	];
-	const constants = Array.from({ length: 64 }, (_, i) =>
-		Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0
-	);
-
 	for (let offset = 0; offset < paddedLength; offset += 64) {
+		if (offset && offset % (256 * 1024) === 0) yield;
+		const view = offset < tailStart ? input : tailView;
+		const blockStart = offset < tailStart ? offset : offset - tailStart;
 		let a = a0;
 		let b = b0;
 		let c = c0;
@@ -48,7 +70,7 @@ export function md5Hex(data: ArrayBuffer): string {
 				f = c ^ (b | ~d);
 				g = (7 * i) % 16;
 			}
-			const sum = (a + f + constants[i] + view.getUint32(offset + g * 4, true)) | 0;
+			const sum = (a + f + constants[i] + view.getUint32(blockStart + g * 4, true)) | 0;
 			const rotated = (sum << shifts[i]) | (sum >>> (32 - shifts[i]));
 			const next = (b + rotated) | 0;
 			a = d;

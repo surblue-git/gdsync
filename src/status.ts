@@ -48,6 +48,9 @@ export class StatusDisplay {
 	private downloading = new Map<string, string>();
 	private nextTransfer = 0;
 	private pendingText: string | null = null;
+	private syncStep = "";
+	private showSyncNotice = false;
+	private syncOverride = "";
 	private get activeDownload(): string | null { return this.downloading.values().next().value ?? null; }
 	/** beginSync()〜endSync() の間に集計する（自動同期は集計しない） */
 	private cycleRunning = false;
@@ -78,11 +81,13 @@ export class StatusDisplay {
 
 	// ---- 同期サイクル（手動同期の開始〜完了を集計） ----
 
-	beginSync(): void {
+	beginSync(notify = false): void {
 		this.offline = false;
 		this.pendingText = null;
+		this.syncStep = "";
 
 		this.cycleRunning = true;
+		this.showSyncNotice = notify && Platform.isMobile;
 		this.snap = {
 			phase: "syncing",
 			currentFile: null,
@@ -104,6 +109,9 @@ export class StatusDisplay {
 	/** サイクル終了。人間可読の要約（1件もなければ null）を返す。戻り値は呼び出し側で Notice に使う */
 	endSync(result?: { pending: number; ops: number; incoming: number; failed: boolean }): string | null {
 		this.cycleRunning = false;
+		this.showSyncNotice = false;
+		this.syncStep = "";
+		this.endProgress();
 
 		this.snap.lastSyncAt = Date.now();
 		this.snap.currentFile = null;
@@ -182,6 +190,11 @@ export class StatusDisplay {
 		this.render();
 	}
 
+	setSyncStep(step: string): void {
+		this.syncStep = step;
+		if (this.cycleRunning) this.render();
+	}
+
 	// ---- 従来の表示API（フルスキャン等が使用） ----
 
 	set(text: string): void {
@@ -190,21 +203,30 @@ export class StatusDisplay {
 
 	/** 長時間処理の進捗。モバイルでは Notice を使い回して更新 */
 	progress(text: string): void {
-		this.set(text);
-		if (Platform.isMobile) {
-			if (!this.progressNotice) {
-				this.progressNotice = new Notice(`GDSync: ${text}`, 0);
-			} else {
-				this.progressNotice.setMessage(`GDSync: ${text}`);
-			}
+		this.syncOverride = text;
+		if (this.cycleRunning) this.render();
+		else this.set(text);
+		if (Platform.isMobile && !this.cycleRunning) this.updateNotice(text);
+	}
+
+	private updateNotice(text: string): void {
+		if (!this.progressNotice) {
+			this.progressNotice = new Notice(`GDSync: ${text}`, 0);
+		} else {
+			this.progressNotice.setMessage(`GDSync: ${text}`);
 		}
 	}
 
 	endProgress(finalText?: string): void {
-		this.set("");
-		if (this.progressNotice) {
-			this.progressNotice.hide();
-			this.progressNotice = null;
+		this.syncOverride = "";
+		if (this.cycleRunning) {
+			this.render();
+		} else {
+			this.set("");
+			if (this.progressNotice) {
+				this.progressNotice.hide();
+				this.progressNotice = null;
+			}
 		}
 		if (finalText) new Notice(`GDSync: ${finalText}`);
 	}
@@ -213,21 +235,24 @@ export class StatusDisplay {
 
 	private render(): void {
 		if (this.uploading.size > 0) {
-			if (this.uploading.size === 1) {
-				this.set(t.uploadingStatus(this.uploading.values().next().value!));
-			} else {
-				this.set(t.uploadingStatusN(this.uploading.size, this.uploading.values().next().value!));
-			}
+			const file = this.uploading.values().next().value!;
+			this.renderActivity(this.uploading.size === 1
+				? t.uploadingStatus(file) : t.uploadingStatusN(this.uploading.size, file));
 			return;
 		}
 		if (this.activeDownload) {
-			this.set(t.downloading(this.activeDownload));
+			this.renderActivity(t.downloading(this.activeDownload));
 			return;
 		}
 		if (this.cycleRunning) {
-			this.set(t.syncing);
+			this.renderActivity(this.syncOverride || this.syncStep || t.syncing);
 			return;
 		}
 		this.set(this.pendingText ?? (this.offline ? t.offlineUploadPending : ""));
+	}
+
+	private renderActivity(text: string): void {
+		this.set(text);
+		if (this.showSyncNotice && this.syncStep) this.updateNotice(text);
 	}
 }

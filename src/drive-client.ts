@@ -76,11 +76,13 @@ function buildMultipartBody(
 }
 
 export class DriveClient {
+	onRequest?: (transfer: boolean) => void;
 	constructor(private auth: AuthManager) { }
 
 	/** 認証ヘッダ付与 + 401時1回だけリフレッシュ&リトライ + エラー分類 */
 	private async call(
-		params: Omit<RequestUrlParam, "throw">
+		params: Omit<RequestUrlParam, "throw">,
+		transfer = false
 	): Promise<RequestUrlResponse> {
 		const exec = async (): Promise<RequestUrlResponse> => {
 			const token = await this.auth.getAccessToken();
@@ -89,6 +91,7 @@ export class DriveClient {
 				Authorization: `Bearer ${token}`,
 			};
 			try {
+				this.onRequest?.(transfer);
 				const request = requestUrl({ ...params, headers, throw: false });
 				return await ((!params.method || params.method === "GET")
 					? readWithTimeout(request, "Google Drive") : request);
@@ -190,7 +193,7 @@ export class DriveClient {
 	async download(fileId: string): Promise<ArrayBuffer> {
 		const res = await this.call({
 			url: `${API}/files/${fileId}?alt=media`,
-		});
+		}, true);
 		return res.arrayBuffer;
 	}
 
@@ -215,7 +218,7 @@ export class DriveClient {
 				headers: p.fileId && p.ifMatch ? { "If-Match": p.ifMatch } : undefined,
 				contentType,
 				body,
-			});
+			}, true);
 		} catch (e) {
 			if (e instanceof ApiError && e.status === 409 && p.creationId && !p.fileId) {
 				// Recover the successful creation; the engine compares the actual bytes before ACK.
@@ -284,7 +287,8 @@ export class DriveClient {
 	 */
 	async listChanges(
 		pageToken: string,
-		checkpoint?: () => void
+		checkpoint?: () => void,
+		onPage?: () => void
 	): Promise<{ changes: DriveChange[]; newStartPageToken: string }> {
 		const changes: DriveChange[] = [];
 		let token = pageToken;
@@ -299,6 +303,7 @@ export class DriveClient {
 				spaces: "drive",
 			});
 			const res = await this.call({ url: `${API}/changes?${params.toString()}` });
+			onPage?.();
 			const data = res.json;
 			for (const c of data.changes || []) changes.push(c as DriveChange);
 			if (data.newStartPageToken) {

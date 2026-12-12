@@ -57,6 +57,11 @@ export default class GdsyncPlugin extends Plugin {
 			callback: () => void this.engine.syncNow({ awaitUploads: true, notify: true }),
 		});
 		this.addCommand({
+			id: "sync-with-full-local-check",
+			name: t.syncFullCheck,
+			callback: () => void this.engine.syncNow({ notify: true, fullLocalCheck: true }),
+		});
+		this.addCommand({
 			id: "restore-verified-empty-conflicts",
 			name: "確認済みの空ファイルを復旧",
 			callback: async () => {
@@ -190,14 +195,14 @@ export default class GdsyncPlugin extends Plugin {
 		// アプリ復帰時に差分同期（モバイルでの主要トリガー）
 		this.registerDomEvent(document, "visibilitychange", () => {
 			if (document.visibilityState === "visible" && this.isActive()) {
-				void this.engine.syncNow();
+				void this.engine.syncNow({ reason: "resume" });
 			}
 		});
 
 		if (!this.isActive() || this.settings.syncPaused) return;
 		await this.ops.ensureNoMedia(this.engine.basePath());
 		if (this.settings.syncOnStartup && !this.settings.syncPaused) {
-			await this.engine.syncNow();
+			await this.engine.syncNow({ reason: "startup" });
 			if (this.settings.syncPaused) return;
 			// eager 指定ファイルは起動時に実体を揃える（他プラグインが読む前に）
 			await this.engine.hydrateEagerFiles();

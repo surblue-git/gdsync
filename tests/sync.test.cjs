@@ -195,6 +195,121 @@ test('a repeated unchanged sync does not rewrite the index checkpoint', async ()
 	f.close();
 });
 
+test('regular sync skips verified files, while full checks detect same-stat edits', async (ctx) => {
+	const f = await fixture({ 'GDrive/a.md': 'base' });
+	ctx.after(f.close);
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	f.track('a.md', { hydratedMd5: hash, remoteMd5: hash });
+	await f.engine.syncNow();
+	let reads = 0;
+	const read = f.ops.readBinary.bind(f.ops);
+	f.ops.readBinary = async file => { reads++; return read(file); };
+	await f.engine.syncNow();
+	assert.equal(reads, 0);
+	const file = f.files.get('GDrive/a.md');
+	file.data = bytes('edit');
+	await f.engine.syncNow({ reason: 'resume' });
+	assert.ok(reads > 0);
+	assert.equal(text(file), 'edit');
+	assert.ok(f.engine.getDiagnostics().some(line => line.startsWith('resume ')));
+});
+
+test('an edit during local hashing stops the cycle before applying a remote removal', async (ctx) => {
+	const f = await fixture({ 'GDrive/a.md': 'base' });
+	ctx.after(f.close);
+	const file = f.files.get('GDrive/a.md');
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	const entry = f.track('a.md', { hydratedMd5: hash, remoteMd5: hash, localMd5: hash, syncState: 'clean' });
+	f.ops.readBinary = async () => {
+		const old = bytes(file.data);
+		await f.app.vault.modifyBinary(file, bytes('edit'));
+		return old;
+	};
+	let calls = 0;
+	f.drive.listChanges = async () => { calls++; return { changes: [{ fileId: entry.fileId, removed: true }], newStartPageToken: 'next' }; };
+	await f.engine.syncNow();
+	assert.equal(calls, 0);
+	assert.equal(entry.dirty, true);
+	assert.equal(text(file), 'edit');
+});
+
+test('applying a remote folder removal verifies file bytes and keeps unnoticed edits', async (ctx) => {
+	const f = await fixture({ 'GDrive/docs/edit.md': 'base', 'GDrive/docs/clean.md': 'base' });
+	ctx.after(f.close);
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	for (const rel of ['docs/edit.md', 'docs/clean.md']) f.track(rel, { hydratedMd5: hash, remoteMd5: hash });
+	f.index.setFolder('docs', 'folder');
+	await f.engine.syncNow();
+	f.files.get('GDrive/docs/edit.md').data = bytes('edit');
+	f.drive.listChanges = async () => ({
+		changes: [{ fileId: 'folder', removed: true }], newStartPageToken: 'after-delete',
+	});
+	await f.engine.pullChanges();
+	assert.equal(text(f.files.get('GDrive/docs/edit.md')), 'edit');
+	assert.equal(f.index.getFile('docs/edit.md').dirty, true);
+	assert.equal(f.index.getFile('docs/edit.md').fileId, '');
+	assert.equal(f.index.getFolderId('docs'), '');
+	assert.equal(f.files.has('GDrive/docs/clean.md'), false);
+});
+
+test('incoming download retains same-size local edits without a modify event', async (ctx) => {
+	const f = await fixture({ 'GDrive/a.md': 'base' });
+	ctx.after(f.close);
+	const file = f.files.get('GDrive/a.md');
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	const entry = f.track('a.md', { hydratedMd5: hash });
+	f.drive.download = async () => { file.data = bytes('edit'); return bytes('remote'); };
+	assert.equal(await f.engine.downloadInto(file, entry), false);
+	assert.equal(text(file), 'edit');
+	assert.equal(entry.dirty, true);
+});
+
+test('remote removal remains pending if the local file cannot be verified', async (ctx) => {
+	const f = await fixture({ 'GDrive/a.md': 'base' });
+	ctx.after(f.close);
+	const entry = f.track('a.md');
+	f.ops.readBinary = async () => { throw Error('read failed'); };
+	f.drive.listChanges = async () => ({
+		changes: [{ fileId: entry.fileId, removed: true }], newStartPageToken: 'after-delete',
+	});
+	await f.engine.pullChanges();
+	assert.equal(text(f.files.get('GDrive/a.md')), 'base');
+	assert.equal(f.index.data.incoming.length, 1);
+	assert.match(f.index.data.incomingErrors[entry.fileId], /read failed/);
+});
+
+test('the status bar returns to the current sync step after a transfer', async (ctx) => {
+	const f = await fixture();
+	ctx.after(f.close);
+	const labels = [];
+	f.status.el = { setText: label => labels.push(label) };
+	f.drive.listChanges = async () => {
+		assert.match(labels.at(-1), /Fetching Drive changes/);
+		const transfer = f.status.downloadStarting('a.md');
+		assert.match(labels.at(-1), /a\.md/);
+		f.status.downloadFinished(transfer, true);
+		assert.match(labels.at(-1), /Fetching Drive changes/);
+		return { changes: [], newStartPageToken: 'next' };
+	};
+	await f.engine.syncNow({ notify: true });
+	assert.ok(labels.some(label => /Checking local files/.test(label)));
+	assert.ok(labels.some(label => /Saving sync records/.test(label)));
+	assert.equal(labels.at(-1), '');
+});
+
+test('cooperative MD5 matches Node crypto across padding and yield boundaries', async () => {
+	const { createHash } = require('node:crypto');
+	const { md5Hex, md5HexCooperative } = require('../src/content-md5.ts');
+	for (const size of [0, 55, 56, 63, 64, 65, 262143, 262144, 524289]) {
+		const data = Uint8Array.from({ length: size }, (_, i) => i % 251);
+		const expected = createHash('md5').update(data).digest('hex');
+		let checkpoints = 0;
+		assert.equal(await md5HexCooperative(data.buffer, async () => { checkpoints++; }), expected);
+		assert.equal(md5Hex(data.buffer), expected);
+		if (size >= 262144) assert.ok(checkpoints > 0);
+	}
+});
+
 test('root and subfolder paths reject traversal; connection codes do not remount existing targets', () => {
 	assert.equal(paths.vaultPath('', 'A/image.png'), 'A/image.png');
 	assert.equal(paths.relativePath('GDrive', 'GDrive/A.md'), 'A.md');
@@ -657,7 +772,7 @@ test('download does not overwrite an edit made during the network request', asyn
 
 test('text downloads preserve Windows BOMs and non-UTF-8 document bytes', async () => {
 	const f = await fixture({ 'GDrive/a.txt': '' });
-	const entry = f.track('a.txt');
+	const entry = f.track('a.txt', { hydrated: false, hydratedMd5: undefined });
 	const file = f.files.get('GDrive/a.txt');
 	for (const data of [bytes('\uFEFF日本語\r\n'), Uint8Array.of(0x82, 0xa0, 13, 10).buffer]) {
 		f.drive.download = async () => data;
@@ -832,7 +947,9 @@ test('remote folder removal preserves unindexed local files in that folder', asy
 });
 
 test('cache eviction updates its local fingerprint so the empty stub is not reuploaded', async () => {
-	const f = await fixture({ 'GDrive/a.md': 'cached' }); f.track('a.md');
+	const f = await fixture({ 'GDrive/a.md': 'cached' });
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('cached'));
+	f.track('a.md', { hydratedMd5: hash, remoteMd5: hash });
 	await f.engine.evictCache(); assert.equal(text(f.files.get('GDrive/a.md')), '');
 	await f.engine.reconcileLocal(); assert.equal(f.index.getFile('a.md').dirty, false); assert.equal(f.index.getFile('a.md').hydrated, false); f.close();
 });
