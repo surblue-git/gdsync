@@ -6,7 +6,7 @@ const Module = require('node:module');
 const ts = require('typescript');
 const { webcrypto } = require('node:crypto');
 global.crypto = webcrypto;
-global.window = { localStorage: { getItem: () => 'en' }, setTimeout, clearTimeout };
+global.window = { localStorage: { getItem: () => 'en' }, setTimeout, clearTimeout, setInterval: () => 1 };
 
 class TFile {
 	constructor(path, text = '') { this.path = path; this.data = bytes(text); this.stat = { mtime: 1, size: this.data.byteLength }; }
@@ -36,6 +36,7 @@ const { DEFAULT_SETTINGS, applySharedSettings } = require('../src/types.ts');
 const { MountMigration } = require('../src/mount-migration.ts');
 const { rewriteLink } = require('../src/link-rewrite.ts');
 const paths = require('../src/sync-paths.ts');
+const { syncInactiveReason } = require('../src/sync-readiness.ts');
 
 function bytes(value) { return typeof value === 'string' ? new TextEncoder().encode(value).buffer : value.slice(0); }
 function text(file) { return new TextDecoder().decode(file.data); }
@@ -136,7 +137,9 @@ async function fixture(initial = {}, mode = 'subfolder') {
 		download: async () => bytes('remote'), trash: async () => {}, patchMeta: async () => ({}),
 	};
 	plugin.engine = new SyncEngine(plugin, drive, plugin.index, plugin.ops, plugin.status);
-	plugin.isActive = () => plugin.index.ready && !plugin.engine.migrating;
+	plugin.getInactiveReason = () => syncInactiveReason(plugin.settings, plugin.index.data,
+		plugin.index.ready, plugin.engine.migrating, obsidian.Platform.isMobile, plugin.engine.basePath());
+	plugin.isActive = () => plugin.getInactiveReason() === null;
 	plugin.index.data.rootFolderId = 'root';
 	plugin.index.data.mountBase = plugin.engine.basePath();
 	plugin.index.data.changesPageToken = 'old';
@@ -195,26 +198,33 @@ test('a repeated unchanged sync does not rewrite the index checkpoint', async ()
 	f.close();
 });
 
-test('regular sync skips verified files, while full checks detect same-stat edits', async (ctx) => {
-	const f = await fixture({ 'GDrive/a.md': 'base' });
+test('startup and resume skip verified files; idle and explicit checks detect same-stat edits', async (ctx) => {
+	const f = await fixture({ 'GDrive/a.md': 'base', 'GDrive/b.md': 'base' });
 	ctx.after(f.close);
 	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
-	f.track('a.md', { hydratedMd5: hash, remoteMd5: hash });
-	await f.engine.syncNow();
+	const a = f.track('a.md', { hydratedMd5: hash, remoteMd5: hash, localMd5: hash, syncState: 'clean' });
+	const b = f.track('b.md', { hydratedMd5: hash, remoteMd5: hash, localMd5: hash, syncState: 'clean' });
 	let reads = 0;
 	const read = f.ops.readBinary.bind(f.ops);
 	f.ops.readBinary = async file => { reads++; return read(file); };
-	await f.engine.syncNow();
+	await f.engine.syncNow({ reason: 'startup' });
+	await f.engine.syncNow({ reason: 'resume' });
 	assert.equal(reads, 0);
 	const file = f.files.get('GDrive/a.md');
 	file.data = bytes('edit');
-	await f.engine.syncNow({ reason: 'resume' });
-	assert.ok(reads > 0);
+	await f.engine.auditLocalInBackground();
+	assert.equal(a.dirty, true);
 	assert.equal(text(file), 'edit');
-	assert.ok(f.engine.getDiagnostics().some(line => line.startsWith('resume ')));
+	assert.ok(reads > 0);
+	const second = f.files.get('GDrive/b.md');
+	second.data = bytes('mine');
+	f.drive.getMeta = async () => ({ md5Checksum: hash, size: '4' });
+	await f.engine.syncNow({ fullLocalCheck: true });
+	assert.equal(text(second), 'mine');
+	assert.notEqual(b.localMd5, hash);
 });
 
-test('an edit during local hashing stops the cycle before applying a remote removal', async (ctx) => {
+test('an edit during explicit local hashing prevents application of prefetched remote removal', async (ctx) => {
 	const f = await fixture({ 'GDrive/a.md': 'base' });
 	ctx.after(f.close);
 	const file = f.files.get('GDrive/a.md');
@@ -227,10 +237,98 @@ test('an edit during local hashing stops the cycle before applying a remote remo
 	};
 	let calls = 0;
 	f.drive.listChanges = async () => { calls++; return { changes: [{ fileId: entry.fileId, removed: true }], newStartPageToken: 'next' }; };
-	await f.engine.syncNow();
-	assert.equal(calls, 0);
+	await f.engine.syncNow({ fullLocalCheck: true });
+	assert.equal(calls, 1);
+	assert.equal(f.index.data.changesPageToken, 'old');
 	assert.equal(entry.dirty, true);
 	assert.equal(text(file), 'edit');
+});
+
+test('Drive changes are requested concurrently with local content reconciliation', async (ctx) => {
+	const f = await fixture({ 'GDrive/a.md': 'base' });
+	ctx.after(f.close);
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	f.track('a.md', { hydratedMd5: hash, remoteMd5: hash });
+	const response = deferred(), reading = deferred();
+	let requests = 0;
+	f.drive.listChanges = async () => { requests++; return response.promise; };
+	const read = f.ops.readBinary.bind(f.ops);
+	f.ops.readBinary = async file => { reading.resolve(); return read(file); };
+	const cycle = f.engine.syncNow();
+	await reading.promise;
+	assert.equal(requests, 1);
+	assert.equal(f.index.data.changesPageToken, 'old');
+	response.resolve({ changes: [], newStartPageToken: 'next' });
+	await cycle;
+	assert.equal(f.index.data.changesPageToken, 'next');
+});
+
+test('idle auditing advances in bounded batches and stops when paused', async (ctx) => {
+	const f = await fixture();
+	ctx.after(f.close);
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	for (let i = 0; i < 65; i++) {
+		const rel = i + '.md';
+		f.put('GDrive/' + rel, 'base');
+		f.track(rel, { hydratedMd5: hash, remoteMd5: hash, localMd5: hash, syncState: 'clean' });
+	}
+	await f.engine.syncNow();
+	let reads = 0;
+	const read = f.ops.readBinary.bind(f.ops);
+	f.ops.readBinary = async file => { reads++; return read(file); };
+	await f.engine.auditLocalInBackground();
+	assert.ok(reads > 1 && reads <= 32);
+	const first = reads;
+	await f.engine.auditLocalInBackground();
+	assert.ok(reads > first && reads <= 64);
+	await f.engine.setPaused(true);
+	const beforePause = reads;
+	await f.engine.auditLocalInBackground();
+	assert.equal(reads, beforePause);
+});
+
+test('prefetched changes are discarded if local structural changes are sent', async (ctx) => {
+	const f = await fixture({ 'GDrive/a.md': 'base', 'GDrive/b.md': 'base' });
+	ctx.after(f.close);
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	const a = f.track('a.md', { hydratedMd5: hash, remoteMd5: hash, localMd5: hash, syncState: 'clean' });
+	f.track('b.md', { hydratedMd5: hash, remoteMd5: hash });
+	let calls = 0;
+	f.drive.listChanges = async () => {
+		calls++;
+		return { changes: calls === 1 ? [{ fileId: a.fileId, removed: true }] : [], newStartPageToken: 'next' };
+	};
+	const read = f.ops.readBinary.bind(f.ops);
+	let changed = false, flushed = false;
+	f.ops.readBinary = async file => {
+		if (!changed) {
+			changed = true;
+			f.index.data.pendingOps.push({ kind: 'trashRemote', fileId: 'unrelated' });
+			f.index.markDirty();
+		}
+		return read(file);
+	};
+	f.drive.trash = async () => { flushed = true; };
+	await f.engine.syncNow();
+	assert.equal(calls, 2);
+	assert.equal(flushed, true);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'base');
+	assert.equal(f.index.data.changesPageToken, 'next');
+});
+
+test('fast sync protects a same-stat edit when the corresponding Drive file is removed', async (ctx) => {
+	const f = await fixture({ 'GDrive/a.md': 'base' });
+	ctx.after(f.close);
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	const entry = f.track('a.md', { hydratedMd5: hash, remoteMd5: hash, localMd5: hash, syncState: 'clean' });
+	const file = f.files.get('GDrive/a.md');
+	file.data = bytes('edit');
+	f.drive.listChanges = async () => ({ changes: [{ fileId: entry.fileId, removed: true }], newStartPageToken: 'next' });
+	f.drive.upload = async () => { throw Error('offline'); };
+	await f.engine.syncNow({ reason: 'resume' });
+	assert.equal(text(f.files.get('GDrive/a.md')), 'edit');
+	assert.equal(entry.dirty, true);
+	assert.equal(entry.fileId, '');
 });
 
 test('applying a remote folder removal verifies file bytes and keeps unnoticed edits', async (ctx) => {
@@ -310,6 +408,282 @@ test('cooperative MD5 matches Node crypto across padding and yield boundaries', 
 	}
 });
 
+test('inactive reasons distinguish desktop settings, initialization, migration and target mismatch', () => {
+	const settings = { ...DEFAULT_SETTINGS, tokens: {}, rootFolderId: 'root' };
+	const index = { rootFolderId: 'root', mountBase: 'GDrive' };
+	const reason = (s = settings, d = index, ready = true, migrating = false, mobile = false, error = '') =>
+		syncInactiveReason(s, d, ready, migrating, mobile, 'GDrive', error);
+	assert.match(reason(), /Desktop sync is disabled/);
+	assert.equal(reason({ ...settings, enableOnDesktop: true }), null);
+	assert.equal(reason(settings, index, true, false, true), null);
+	assert.match(reason(settings, index, false, false, false, 'checkpoint failed'), /Initialization failed: checkpoint failed/);
+	assert.match(reason(settings, index, false), /Initialization is not complete/);
+	assert.match(reason(settings, index, true, true), /migration/i);
+	assert.match(reason({ ...settings, tokens: null }), /authentication/);
+	assert.match(reason({ ...settings, rootFolderId: '' }), /Select/);
+	assert.match(reason({ ...settings, baseFolder: '' }), /subfolder/);
+	assert.match(reason(settings, { ...index, mountBase: '' }), /target/i);
+	assert.match(reason(settings, { ...index, rootFolderId: 'other' }), /target/i);
+});
+
+test('disabled desktop sync and migration report the actionable reason without touching files', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'correct local content' });
+	f.track('a.md');
+	const before = JSON.stringify(f.index.data);
+	obsidian.Platform.isMobile = false;
+	try {
+		await f.engine.syncNow({ notify: true });
+		assert.match(f.engine.getDiagnostics().join('\n'), /Desktop sync is disabled/);
+		await assert.rejects(f.engine.migrateToRoot(), /Desktop sync is disabled/);
+		assert.equal(text(f.files.get('GDrive/a.md')), 'correct local content');
+		assert.equal(JSON.stringify(f.index.data), before);
+		assert.equal(f.disk.has('.obsidian/plugins/gdsync/mount-migration.json'), false);
+	} finally { obsidian.Platform.isMobile = true; f.close(); }
+});
+
+test('pending migration cannot resume with an uninitialized index', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'correct local content' });
+	f.index.ready = false;
+	f.engine.migrating = true;
+	f.disk.set('.obsidian/plugins/gdsync/mount-migration.json', JSON.stringify({ version: 1, phase: 'moving', rootId: 'root', files: [], folders: [] }));
+	const before = JSON.stringify(f.index.data);
+	await assert.rejects(f.engine.migrateToRoot(), /Initialization/);
+	assert.equal(JSON.stringify(f.index.data), before);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'correct local content');
+	assert.equal(f.settings.mountMode, 'subfolder'); f.close();
+});
+
+test('target changes distinguish failed initialization from indexed folders and pending work', async () => {
+	const f = await fixture(); const before = JSON.stringify(f.index.data);
+	assert.equal(f.engine.canChangeTarget(), true);
+	f.index.ready = false;
+	assert.match(f.engine.targetChangeBlockReason(), /Initialization/);
+	assert.equal(f.engine.canChangeTarget(), false);
+	f.index.ready = true;
+	f.index.data.folders.A = 'folder-id';
+	assert.match(f.engine.targetChangeBlockReason(), /0 indexed files, 1 folders/);
+	assert.equal(f.engine.canChangeTarget(), false);
+	delete f.index.data.folders.A;
+	f.index.data.incoming = [remoteChange()];
+	assert.match(f.engine.targetChangeBlockReason(), /1 incoming changes/);
+	f.index.data.incoming = [];
+	f.index.data.pendingOps = [{ type: 'trash', fileId: 'remote-a' }];
+	assert.match(f.engine.targetChangeBlockReason(), /1 pending operations/);
+	f.index.data.pendingOps = [];
+	f.engine.migrating = true;
+	assert.match(f.engine.targetChangeBlockReason(), /migration/i);
+	f.engine.migrating = false;
+	f.engine.syncing = true;
+	assert.match(f.engine.targetChangeBlockReason(), /already running/i);
+	f.engine.syncing = false;
+	// Reading the reason never clears the original registrations or queues.
+	f.index.data.incoming = undefined;
+	assert.equal(JSON.stringify(f.index.data), before); f.close();
+});
+
+test('folder-only checkpoint can switch to root without resetting Drive identities or touching files', async () => {
+	const f = await fixture({ 'Notes/a.md': 'correct contents' });
+	for (let i = 0; i < 24; i++) f.index.data.folders['folder-' + i] = 'drive-folder-' + i;
+	const folders = JSON.stringify(f.index.data.folders);
+	f.index.data.folderCreationIds = { 'folder-0': 'reserved-id' };
+	let writes = 0;
+	f.drive.upload = async () => { writes++; throw Error('Unexpected remote write'); };
+	f.drive.patchMeta = f.drive.trash = f.drive.createFolder = f.drive.upload;
+	assert.equal(f.engine.canChangeTarget(), false); // A different Drive root stays locked.
+	assert.equal(f.engine.mountChangeBlockReason('vaultRoot', 'GDrive'), null);
+	await f.engine.changeMount('vaultRoot', 'GDrive');
+	assert.equal(f.settings.mountMode, 'vaultRoot'); assert.equal(f.index.data.mountBase, '');
+	assert.equal(f.index.data.rootFolderId, 'root'); assert.equal(f.settings.rootFolderId, 'root');
+	assert.equal(JSON.stringify(f.index.data.folders), folders);
+	assert.equal(f.index.data.folderCreationIds['folder-0'], 'reserved-id');
+	assert.equal(f.index.data.changesPageToken, null);
+	assert.equal(text(f.files.get('Notes/a.md')), 'correct contents');
+	assert.equal(writes, 0); assert.equal(Object.keys(f.index.data.files).length, 0);
+	const checkpoint = JSON.parse(f.disk.get('.obsidian/plugins/gdsync/index.json'));
+	assert.equal(checkpoint.mountBase, ''); assert.deepEqual(checkpoint.folders, f.index.data.folders);
+	f.close();
+});
+
+test('wrong Drive root can be corrected with folder-only records after a verified local backup', async () => {
+	const f = await fixture({ 'a.md': 'correct vault contents' });
+	for (let i = 0; i < 24; i++) f.index.data.folders['folder-' + i] = 'old-drive-id-' + i;
+	f.index.data.folderCreationIds = { Notes: 'old-creation-id' };
+	const before = JSON.stringify(f.index.data);
+	let writes = 0;
+	f.drive.upload = f.drive.patchMeta = f.drive.trash = f.drive.createFolder = async () => { writes++; throw Error('No Drive writes'); };
+	f.drive.getMeta = async id => ({ id, name: 'Correct vault', mimeType: 'application/vnd.google-apps.folder' });
+	await f.engine.changeDriveFolder('correct-root');
+	assert.equal(f.settings.rootFolderId, 'correct-root'); assert.equal(f.settings.rootFolderName, 'Correct vault');
+	assert.equal(f.index.data.rootFolderId, 'correct-root'); assert.equal(f.index.data.mountBase, 'GDrive');
+	assert.deepEqual(f.index.data.folders, {}); assert.equal(f.index.data.folderCreationIds, undefined);
+	assert.equal(f.index.data.changesPageToken, null); assert.equal(text(f.files.get('a.md')), 'correct vault contents');
+	assert.equal(writes, 0);
+	const backupPath = [...f.disk.keys()].find(p => p.startsWith('.obsidian/plugins/gdsync/target-change-backup/') && p.endsWith('.json'));
+	const backup = JSON.parse(f.disk.get(backupPath));
+	assert.equal(JSON.stringify(backup.index), before); assert.equal(backup.settings.rootFolderId, 'root');
+	assert.equal('tokens' in backup.settings, false); assert.equal('clientSecret' in backup.settings, false);
+	assert.equal(f.engine.canChangeTarget(), true); f.close();
+});
+
+test('Drive root correction refuses inaccessible folders, unsafe state and failed backup without clearing anything', async () => {
+	for (const failure of ['inaccessible', 'file', 'trashed', 'backup', 'verify', 'registered', 'incoming', 'pending', 'migration', 'initialization', 'race']) {
+		const f = await fixture({ 'a.md': 'correct vault contents' }); f.index.data.folders.Notes = 'old-notes';
+		if (failure === 'registered') f.track('a.md');
+		if (failure === 'incoming') f.index.data.incoming = [remoteChange()];
+		if (failure === 'pending') f.index.data.pendingOps.push({ kind: 'trashRemote', fileId: 'remote' });
+		if (failure === 'migration') f.engine.migrating = true;
+		if (failure === 'initialization') f.index.ready = false;
+		f.drive.getMeta = async id => {
+			if (failure === 'inaccessible') throw Error('404 inaccessible');
+			if (failure === 'race') { f.index.data.incoming = [remoteChange()]; }
+			return { id, name: 'Correct vault', mimeType: failure === 'file' ? 'text/plain' : 'application/vnd.google-apps.folder', trashed: failure === 'trashed' };
+		};
+		const adapter = f.app.vault.adapter; const write = adapter.write; const read = adapter.read;
+		adapter.write = async (p, value) => { if (failure === 'backup' && p.includes('target-change-backup/')) throw Error('disk full'); return write(p, value); };
+		adapter.read = async p => failure === 'verify' && p.includes('target-change-backup/') ? 'damaged' : read(p);
+		const before = JSON.stringify(f.index.data);
+		await assert.rejects(f.engine.changeDriveFolder('correct-root'));
+		assert.equal(f.settings.rootFolderId, 'root'); assert.equal(f.index.data.rootFolderId, 'root');
+		assert.equal(f.index.data.folders.Notes, 'old-notes'); assert.equal(text(f.files.get('a.md')), 'correct vault contents');
+		if (failure !== 'race') assert.equal(JSON.stringify(f.index.data), before);
+		else assert.equal(f.index.data.incoming.length, 1);
+		f.close();
+	}
+});
+
+test('failed target checkpoint writes stop sync until reload and retain the old-target backup', async () => {
+	const f = await fixture(); f.index.data.folders.Notes = 'old-notes';
+	const write = f.app.vault.adapter.write;
+	f.app.vault.adapter.write = async (p, value) => { if (p.endsWith('index.json.tmp')) throw Error('disk full'); return write(p, value); };
+	await assert.rejects(f.engine.changeDriveFolder('correct-root'), /disk full/);
+	assert.equal(f.index.ready, false); assert.equal(f.plugin.isActive(), false);
+	assert.ok([...f.disk.keys()].some(p => p.includes('target-change-backup/') && p.endsWith('.json'))); f.close();
+});
+
+test('a bad root fails validation before indexing local root files', async () => {
+	const { ApiError } = require('../src/drive-client.ts');
+	const f = await fixture({ 'a.md': 'correct vault contents' }, 'vaultRoot');
+	f.index.data.changesPageToken = null;
+	f.drive.getMeta = async () => { throw new ApiError(404, 'inaccessible root'); };
+	await f.engine.syncNow();
+	assert.equal(Object.keys(f.index.data.files).length, 0);
+	assert.equal(text(f.files.get('a.md')), 'correct vault contents'); f.close();
+});
+
+test('wrong-root correction then root-layout sync adopts the existing nested Drive file', async () => {
+	const { md5Hex } = require('../src/content-md5.ts');
+	const f = await fixture({ 'Notes/a.md': 'correct contents' });
+	for (let i = 0; i < 24; i++) f.index.data.folders['old-' + i] = 'old-drive-' + i;
+	const meta = { id: 'existing-note', name: 'a.md', mimeType: 'text/markdown', parents: ['correct-notes'], size: '16', md5Checksum: md5Hex(bytes('correct contents')) };
+	f.drive.getMeta = async id => id === 'correct-root' ? { id, name: 'Correct vault', mimeType: 'application/vnd.google-apps.folder' } : meta;
+	f.drive.listAll = async () => [meta, { id: 'correct-notes', name: 'Notes', mimeType: 'application/vnd.google-apps.folder', parents: ['correct-root'] }];
+	let writes = 0;
+	f.drive.upload = f.drive.createFolder = f.drive.patchMeta = f.drive.trash = async () => { writes++; throw Error('No duplicate writes'); };
+	await f.engine.changeDriveFolder('correct-root');
+	await f.engine.changeMount('vaultRoot', 'GDrive');
+	await f.engine.syncNow();
+	assert.equal(f.index.data.rootFolderId, 'correct-root'); assert.equal(f.index.data.mountBase, '');
+	assert.equal(f.index.data.folders.Notes, 'correct-notes');
+	assert.equal(f.index.getFile('Notes/a.md').fileId, 'existing-note');
+	assert.equal(f.index.getFile('Notes/a.md').dirty, false); assert.equal(writes, 0);
+	assert.ok(f.status.getSnapshot().lastSuccessAt);
+	assert.equal(text(f.files.get('Notes/a.md')), 'correct contents'); f.close();
+});
+
+test('layout changes retain locks for old mirror contents, registered files and pending work', async () => {
+	for (const initial of [{ 'GDrive/a.md': 'unsent' }, { 'GDrive/a.md': '' }]) {
+		const f = await fixture(initial); f.index.data.folders.Notes = 'remote-notes';
+		await assert.rejects(f.engine.changeMount('vaultRoot', 'GDrive'), /Files remain/);
+		assert.equal(f.settings.mountMode, 'subfolder'); assert.equal(f.index.data.mountBase, 'GDrive'); f.close();
+	}
+	for (const state of ['registered', 'pending', 'incoming', 'migration', 'initialization', 'mismatch', 'collision']) {
+		const f = await fixture({ 'a.md': 'correct contents' }); f.index.data.folders.Notes = 'remote-notes';
+		if (state === 'registered') f.track('missing.md');
+		if (state === 'pending') f.index.data.pendingOps.push({ type: 'trash', fileId: 'remote' });
+		if (state === 'incoming') f.index.data.incoming = [remoteChange()];
+		if (state === 'migration') f.engine.migrating = true;
+		if (state === 'initialization') f.index.ready = false;
+		if (state === 'mismatch') f.index.data.rootFolderId = 'other';
+		if (state === 'collision') f.put('Notes', 'file occupying folder destination');
+		const before = JSON.stringify(f.index.data);
+		await assert.rejects(f.engine.changeMount('vaultRoot', 'GDrive'));
+		assert.equal(JSON.stringify(f.index.data), before);
+		assert.equal(f.settings.mountMode, 'subfolder'); assert.equal(text(f.files.get('a.md')), 'correct contents'); f.close();
+	}
+});
+
+test('initial scan includes nested Drive folders and excludes native documents', async () => {
+	const f = await fixture({}, 'vaultRoot');
+	try {
+		const mimeType = 'application/vnd.google-apps.folder';
+		f.drive.getMeta = async () => ({ id: 'root', mimeType });
+		f.drive.getStartPageToken = async () => 'start';
+		f.drive.listAll = async () => [
+			remoteChange('top.md').file,
+			{ id: 'p', name: 'Notes', parents: ['root'], mimeType },
+			{ id: 'q', name: '2026', parents: ['p'], mimeType },
+			remoteChange('inside.md', { parents: ['q'] }).file,
+			remoteChange('doc', { parents: ['q'], mimeType: 'application/vnd.google-apps.document' }).file,
+		];
+		await f.engine.fullScan();
+		assert.ok(f.files.has('top.md'));
+		assert.ok(f.files.has('Notes/2026/inside.md'));
+		assert.equal(f.index.getFile('Notes/2026/inside.md').hydrated, false);
+		assert.equal(f.files.has('Notes/2026/doc'), false);
+	} finally { f.close(); }
+});
+
+test('first sync after folder-only remount scans and adopts identical root files without duplicates', async () => {
+	const { md5Hex } = require('../src/content-md5.ts');
+	const f = await fixture({ 'Notes/a.md': 'correct contents' }); f.index.data.folders.Notes = 'remote-notes';
+	let scans = 0, uploads = 0;
+	const meta = { id: 'existing-a', name: 'a.md', mimeType: 'text/markdown', parents: ['remote-notes'], size: '16', md5Checksum: md5Hex(bytes('correct contents')) };
+	f.drive.listAll = async () => { scans++; return [meta,
+		{ id: 'remote-notes', name: 'Notes', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
+		{ id: 'google-doc', name: 'Native document', mimeType: 'application/vnd.google-apps.document', parents: ['remote-notes'] }]; };
+	f.drive.getMeta = async id => id === 'root' ? { id, mimeType: 'application/vnd.google-apps.folder' } : meta;
+	f.drive.upload = async () => { uploads++; throw Error('Must not create duplicate'); };
+	await f.engine.changeMount('vaultRoot', 'GDrive');
+	await f.engine.syncNow();
+	assert.equal(scans, 1); assert.equal(uploads, 0);
+	assert.equal(f.index.getFile('Notes/a.md').fileId, 'existing-a');
+	assert.equal(f.index.getFile('Notes/a.md').dirty, false);
+	assert.equal(f.index.data.folders.Notes, 'remote-notes');
+	assert.equal(f.index.getFile('Notes/Native document'), undefined);
+	assert.equal(text(f.files.get('Notes/a.md')), 'correct contents'); f.close();
+});
+
+test('full scan keeps known duplicate folder IDs even when ID ordering favors the empty folder', async () => {
+	const f = await fixture({ 'GDrive/Photos/a.jpg': 'good image', 'GDrive/Photos (1)/a.jpg': '' });
+	const hash = require('../src/content-md5.ts').md5Hex;
+	f.index.setFolder('Photos', 'z-good-folder');
+	f.index.setFolder('Photos (1)', 'a-empty-folder');
+	f.track('Photos/a.jpg', { fileId: 'good-image', hydratedMd5: hash(bytes('good image')), remoteMd5: hash(bytes('good image')) });
+	f.track('Photos (1)/a.jpg', { fileId: 'empty-image', hydrated: false, hydratedMd5: undefined });
+	f.drive.listAll = async () => [
+		{ id: 'a-empty-folder', name: 'Photos', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
+		{ id: 'z-good-folder', name: 'Photos', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
+		{ id: 'empty-image', name: 'a.jpg', mimeType: 'image/jpeg', parents: ['a-empty-folder'], size: '0', md5Checksum: hash(bytes('')) },
+		{ id: 'good-image', name: 'a.jpg', mimeType: 'image/jpeg', parents: ['z-good-folder'], size: '10', md5Checksum: hash(bytes('good image')) },
+	];
+	await f.engine.fullScan();
+	assert.equal(f.index.getFolderId('Photos'), 'z-good-folder');
+	assert.equal(f.index.getFolderId('Photos (1)'), 'a-empty-folder');
+	assert.equal(f.index.getFile('Photos/a.jpg').fileId, 'good-image');
+	assert.equal(f.index.getFile('Photos/a.jpg').dirty, false);
+	assert.equal(text(f.files.get('GDrive/Photos/a.jpg')), 'good image');
+	assert.equal(f.index.pathById('z-good-folder'), 'Photos'); f.close();
+});
+
+test('a repeated change for a known duplicate folder preserves its ordinal alias', async () => {
+	const f = await fixture({ 'GDrive/Photos/a.md': 'main', 'GDrive/Photos (1)/b.md': 'duplicate' });
+	f.index.setFolder('Photos', 'main-folder'); f.index.setFolder('Photos (1)', 'other-folder');
+	await f.engine.applyChange({ fileId: 'other-folder', file: { id: 'other-folder', name: 'Photos', parents: ['root'], mimeType: 'application/vnd.google-apps.folder' } });
+	assert.equal(f.index.getFolderId('Photos'), 'main-folder');
+	assert.equal(f.index.getFolderId('Photos (1)'), 'other-folder');
+	assert.equal(text(f.files.get('GDrive/Photos (1)/b.md')), 'duplicate'); f.close();
+});
+
 test('root and subfolder paths reject traversal; connection codes do not remount existing targets', () => {
 	assert.equal(paths.vaultPath('', 'A/image.png'), 'A/image.png');
 	assert.equal(paths.relativePath('GDrive', 'GDrive/A.md'), 'A.md');
@@ -319,6 +693,43 @@ test('root and subfolder paths reject traversal; connection codes do not remount
 	const target = { ...DEFAULT_SETTINGS, rootFolderId: 'existing' };
 	applySharedSettings(target, { rootFolderId: 'other', baseFolder: 'other' });
 	assert.equal(target.rootFolderId, 'existing'); assert.equal(target.baseFolder, 'GDrive');
+});
+
+test('first sync keeps the actual scan failure instead of replacing it with not-ready', async () => {
+	const { ApiError, NetworkError } = require('../src/drive-client.ts');
+	for (const error of [new ApiError(403, 'Drive access denied'), new NetworkError('connection timed out'), new Error('token refresh failed')]) {
+		const f = await fixture({ 'a.md': 'correct vault-root content' });
+		f.index.data.changesPageToken = null;
+		let writes = 0;
+		f.drive.getMeta = async () => { throw error; };
+		f.drive.upload = async () => { writes++; throw Error('Must not upload'); };
+		await f.engine.syncNow({ notify: true });
+		assert.ok(f.engine.getDiagnostics().some(line => line.includes(error.message)));
+		assert.ok(!f.engine.getDiagnostics().some(line => line.includes('not initialized')));
+		assert.equal(f.index.data.changesPageToken, null);
+		assert.equal(Object.keys(f.index.data.files).length, 0);
+		assert.equal(text(f.files.get('a.md')), 'correct vault-root content');
+		assert.equal(writes, 0); assert.equal(f.status.getSnapshot().lastSuccessAt, undefined);
+		assert.equal(f.engine.isBusy(), false); f.close();
+	}
+});
+
+test('invalid Drive root and standalone scan failures remain visible in diagnostics', async () => {
+	const { ApiError } = require('../src/drive-client.ts');
+	for (const invalid of ['missing', 'file', 'trashed']) {
+		const f = await fixture(); f.index.data.changesPageToken = null;
+		f.drive.getMeta = async () => {
+			if (invalid === 'missing') throw new ApiError(404, 'not found');
+			return { id: 'root', mimeType: invalid === 'file' ? 'text/plain' : 'application/vnd.google-apps.folder', trashed: invalid === 'trashed' };
+		};
+		await f.engine.syncNow();
+		assert.match(f.engine.getDiagnostics().join('\n'), invalid === 'missing' ? /not found|does not exist/ : /not a valid Drive folder/);
+		assert.equal(f.status.getSnapshot().lastSuccessAt, undefined); f.close();
+	}
+	const f = await fixture();
+	f.drive.listAll = async () => { throw Error('listing failed'); };
+	await f.engine.fullScan();
+	assert.match(f.engine.getDiagnostics().join('\n'), /listing failed/); f.close();
 });
 
 test('legacy empty orphan is backed up and restored from Drive without uploading an empty duplicate', async () => {
@@ -1139,7 +1550,7 @@ test('startup initializes settings access without automatically syncing by defau
 	const Plugin = require('../src/main.ts').default;
 	const f = await fixture(); let cycles = 0;
 	f.app.workspace.on = f.app.vault.on = f.app.metadataCache.on = () => ({});
-	f.registerEvent = f.registerDomEvent = () => {};
+	f.registerEvent = f.registerDomEvent = f.registerInterval = () => {};
 	f.engine.syncNow = async () => { cycles++; };
 	global.document = { visibilityState: 'visible' };
 	try {
@@ -1157,7 +1568,7 @@ test('Android startup leaves an absent mirror alone and a full scan creates it w
 	const Plugin = require('../src/main.ts').default;
 	const f = await fixture();
 	f.app.workspace.on = f.app.vault.on = f.app.metadataCache.on = () => ({});
-	f.registerEvent = f.registerDomEvent = () => {};
+	f.registerEvent = f.registerDomEvent = f.registerInterval = () => {};
 	global.document = { visibilityState: 'visible' };
 	obsidian.Platform.isAndroidApp = true;
 	try {

@@ -48,6 +48,8 @@ const en = {
 	syncDetails: "Sync details",
 	syncIdle: "Idle",
 	syncWaiting: "Waiting for transfers / file operations",
+	syncInspectingLocal: "Checking local file metadata",
+	syncBackgroundCheck: (n: number, total: number) => `Background local verification: ${n}/${total}`,
 	syncReconciling: "Checking local files",
 	syncCheckProgress: (n: number, total: number) => `Checking local files ${n}/${total}`,
 	syncReadingEmbeds: "Checking attachments in open notes",
@@ -82,6 +84,12 @@ const en = {
 	migrateConfirmDesc: "All non-excluded files in this vault will become sync targets, including files outside the old mirror. Use a dedicated vault. Local content is backed up in the plugin folder. Unresolved links are reported after migration. Close other editing sessions first.",
 
 	syncNotReady: "GDSync: Sync is inactive, not initialized, or migration is in progress.",
+	syncInitializing: "GDSync: Initialization is not complete. Check the startup error and restart Obsidian.",
+	syncInitializationFailed: (error: string) => `GDSync: Initialization failed: ${error}`,
+	syncAuthMissing: "GDSync: Google Drive authentication is required.",
+	syncFolderMissing: "GDSync: Select a Google Drive sync folder in settings.",
+	syncBaseMissing: "GDSync: Set the local mirror subfolder in settings.",
+	syncDesktopDisabled: "GDSync: Desktop sync is disabled. Turn on Enable on desktop in GDSync settings.",
 	targetChanged: "GDSync: The sync target changed. Restore the previous target or use migration.",
 	syncPending: (n: number, ops: number, incoming: number) => `Drive sync pending: ${n} file(s), ${ops} structure operation(s), ${incoming} incoming change(s).`,
 	syncIncomplete: "Drive sync incomplete. Check pending changes and errors.",
@@ -94,6 +102,10 @@ const en = {
 	migrationDone: "Local migration finished. Sync to send repaired notes to Drive.",
 	diagnoseLinks: "Check attachment links",
 	targetLocked: "This target already contains indexed files. Use migration or a new dedicated vault.",
+	mountFilesPresent: "Files remain inside the current mirror. Use migration to preserve their contents and links.",
+	mountFolderCollision: (path: string) => `Cannot change the mirror layout: a file occupies folder destination ${path}.`,
+	targetRegistered: (files: number, folders: number, pending: number, incoming: number) =>
+		`Cannot change the sync target: ${files} indexed files, ${folders} folders, ${pending} pending operations, ${incoming} incoming changes. Preserve the sync index; use migration or a new dedicated vault.`,
 
 	// ---- auth ----
 	setCredsFirst: "GDSync: Set the client ID and client secret first.",
@@ -144,7 +156,7 @@ const en = {
 	// ---- sync-engine ----
 	noFolderSelected: "GDSync: No Google Drive folder has been selected.",
 	rootNotFound: (id: string) =>
-		`GDSync: The Drive folder ID "${id}" does not exist. Check the ID (a stray character can break it) and re-select the folder.`,
+		`GDSync: The Drive folder ID "${id}" does not exist or cannot be accessed by the signed-in account. Check the ID and Google account, then re-select the folder.`,
 	rootNotFolder: (id: string) =>
 		`GDSync: "${id}" is not a valid Drive folder (it may be a file or trashed). Re-select the folder.`,
 	rootResolveFailed: (detail: string) =>
@@ -270,7 +282,7 @@ const en = {
 		"Maximum number of files kept with content (oldest are released first).",
 	enableOnDesktop: "Enable on desktop",
 	enableOnDesktopDesc:
-		"Usually unnecessary — on desktop, use a Google Drive for Desktop synced folder as the vault instead.",
+		"Enable this to use GDSync on a PC, including a laptop. Keep the vault outside Google Drive for Desktop sync. Leave this off when Google Drive for Desktop handles sync.",
 	headingMaintenance: "Maintenance",
 	settingsSyncNow: "Sync now",
 	settingsSyncNowDesc:
@@ -311,6 +323,8 @@ const ja: Strings = {
 	syncDetails: "同期の詳細",
 	syncIdle: "待機中",
 	syncWaiting: "送受信・ファイル処理の終了待ち",
+	syncInspectingLocal: "ローカルファイルの更新情報を確認中",
+	syncBackgroundCheck: (n: number, total: number) => `バックグラウンド照合 ${n}/${total}`,
 	syncReconciling: "ローカルファイルを照合中",
 	syncCheckProgress: (n: number, total: number) => `ローカルファイルを照合中 ${n}/${total}`,
 	syncReadingEmbeds: "開いているノートの添付を確認中",
@@ -345,6 +359,12 @@ const ja: Strings = {
 	migrateConfirmDesc: "旧ミラー外のファイルを含め、除外対象以外のVault内ファイルが同期対象になります。専用Vaultで使用してください。元の内容はプラグインフォルダへ退避します。未解決リンクは移行後に表示します。他の端末やウィンドウでの編集を止めてから実行してください。",
 
 	syncNotReady: "GDSync: 同期が無効・初期化前、または移行中です。",
+	syncInitializing: "GDSync: 初期化が完了していません。起動時のエラーを確認し、Obsidianを再起動してください。",
+	syncInitializationFailed: (error: string) => `GDSync: 初期化に失敗しました: ${error}`,
+	syncAuthMissing: "GDSync: Google Driveへの認証が必要です。",
+	syncFolderMissing: "GDSync: 設定でGoogle Driveの同期フォルダを選択してください。",
+	syncBaseMissing: "GDSync: 設定でローカルのミラー用サブフォルダを指定してください。",
+	syncDesktopDisabled: "GDSync: デスクトップの同期が無効です。GDSync設定の「デスクトップで有効化」をオンにしてください。",
 	targetChanged: "GDSync: 同期先が変更されています。元の設定に戻すか移行機能を使用してください。",
 	syncPending: (n: number, ops: number, incoming: number) => `Driveとの同期は未完了: 未送信${n}件・構造変更${ops}件・未適用差分${incoming}件。`,
 	syncIncomplete: "Driveとの同期は未完了です。保留中の変更・エラーを確認してください。",
@@ -357,6 +377,10 @@ const ja: Strings = {
 	migrationDone: "ローカルの移行が完了しました。同期して修復したノートをDriveに送信してください。",
 	diagnoseLinks: "添付リンクを診断",
 	targetLocked: "既に同期対象が登録されています。移行機能または新しい専用Vaultを使用してください。",
+	mountFilesPresent: "現在のミラー内にファイルが残っています。内容とリンクを保全するため、移行機能を使用してください。",
+	mountFolderCollision: (path: string) => `配置を変更できません: フォルダの配置先「${path}」にファイルがあります。`,
+	targetRegistered: (files: number, folders: number, pending: number, incoming: number) =>
+		`同期先を変更できません: 登録ファイル${files}件・フォルダ${folders}件・保留操作${pending}件・受信差分${incoming}件。同期記録を保持し、移行機能または新しい専用Vaultを使用してください。`,
 
 	// ---- auth ----
 	setCredsFirst: "GDSync: 先にクライアントIDとクライアントシークレットを設定してください。",
@@ -407,7 +431,7 @@ const ja: Strings = {
 	// ---- sync-engine ----
 	noFolderSelected: "GDSync: 同期対象の Google Drive フォルダが未選択です。",
 	rootNotFound: (id: string) =>
-		`GDSync: Drive フォルダID「${id}」が存在しません。IDに余分な文字が混入していないか確認し、フォルダを選び直してください。`,
+		`GDSync: Drive フォルダID「${id}」が存在しないか、認証中のアカウントからアクセスできません。IDとGoogleアカウントを確認し、フォルダを選び直してください。`,
 	rootNotFolder: (id: string) =>
 		`GDSync:「${id}」は有効な Drive フォルダではありません（ファイル、またはゴミ箱内の可能性）。フォルダを選び直してください。`,
 	rootResolveFailed: (detail: string) =>
@@ -533,7 +557,7 @@ const ja: Strings = {
 		"内容を保持するファイル数の上限（古いものから解放）。",
 	enableOnDesktop: "デスクトップで有効化",
 	enableOnDesktopDesc:
-		"通常は不要 — デスクトップでは Google Drive for Desktop の同期フォルダを Vault として使ってください。",
+		"ノートPCを含むPCでGDSyncを使用する場合はオンにしてください。VaultはGoogle Drive for Desktopの同期対象外に置いてください。Google Drive for Desktopで同期する場合はオフのままにします。",
 	headingMaintenance: "メンテナンス",
 	settingsSyncNow: "今すぐ同期",
 	settingsSyncNowDesc:

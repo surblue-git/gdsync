@@ -9,6 +9,7 @@ import { SyncEngine } from "./sync-engine";
 import { DEFAULT_SETTINGS, GdsyncSettings } from "./types";
 import { recordParsedText } from "./attachment-links";
 import { Suppressor, VaultOps } from "./vault-ops";
+import { syncInactiveReason } from "./sync-readiness";
 
 export default class GdsyncPlugin extends Plugin {
 	settings: GdsyncSettings = DEFAULT_SETTINGS;
@@ -18,6 +19,7 @@ export default class GdsyncPlugin extends Plugin {
 	ops!: VaultOps;
 	engine!: SyncEngine;
 	status!: StatusDisplay;
+	private startupError = "";
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
@@ -134,6 +136,7 @@ export default class GdsyncPlugin extends Plugin {
 		this.app.workspace.onLayoutReady(() => {
 			void this.startup().catch((e) => {
 				this.index.ready = false;
+				this.startupError = e instanceof Error ? e.message : String(e);
 				new Notice(String(e), 15000);
 			});
 		});
@@ -192,6 +195,12 @@ export default class GdsyncPlugin extends Plugin {
 			})
 		);
 
+		// Advance the content audit only while the engine is idle.
+		this.registerInterval(window.setInterval(() => {
+			if (document.visibilityState === "visible") void this.engine.auditLocalInBackground()
+				.catch(e => console.error("gdsync: background audit failed", e));
+		}, 500));
+
 		// アプリ復帰時に差分同期（モバイルでの主要トリガー）
 		this.registerDomEvent(document, "visibilitychange", () => {
 			if (document.visibilityState === "visible" && this.isActive()) {
@@ -225,17 +234,17 @@ export default class GdsyncPlugin extends Plugin {
 
 	/** 同期機能が有効か（設定完了 + プラットフォーム条件） */
 	isActive(): boolean {
-		const s = this.settings;
-		if (!this.index?.ready || this.engine?.migrating) return false;
-		if (!s.tokens || !s.rootFolderId || (s.mountMode !== "vaultRoot" && !s.baseFolder)) return false;
-		if (this.index.data.rootFolderId && this.index.data.rootFolderId !== s.rootFolderId) return false;
-		if (this.index.data.mountBase !== undefined && this.index.data.mountBase !== this.engine.basePath()) return false;
-		return Platform.isMobile || s.enableOnDesktop;
+		return this.getInactiveReason() === null;
+	}
+
+	getInactiveReason(): string | null {
+		return syncInactiveReason(this.settings, this.index?.data ?? {}, !!this.index?.ready,
+			!!this.engine?.migrating, Platform.isMobile, this.engine?.basePath() ?? "", this.startupError);
 	}
 
 	onunload(): void {
 		this.auth.dispose();
-		this.engine.queue.clear();
+		this.engine.dispose();
 		void this.index.flush().catch((e) => console.error("gdsync: shutdown save failed", e));
 	}
 

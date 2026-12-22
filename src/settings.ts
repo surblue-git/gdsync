@@ -262,39 +262,23 @@ export class GdsyncSettingTab extends PluginSettingTab {
 			)
 			.addText((text) => {
 				text.setPlaceholder(t.driveFolderPlaceholder)
-					.setValue(s.rootFolderId)
-					.onChange(async (v) => {
-						if (!this.plugin.engine.canChangeTarget()) { new Notice(t.targetLocked); return; }
-						s.rootFolderId = extractFolderId(v);
-						s.rootFolderName = "";
-						this.plugin.index.reset(s.rootFolderId);
-						this.plugin.index.data.mountBase = this.plugin.engine.basePath();
-						await this.plugin.index.flush();
-						await this.plugin.saveSettings();
-					});
-				// フォーカスが外れたら、手入力IDの実在を検証してフォルダ名を解決する。
-				// 無効なID（余分な文字の混入など）を黙って受け入れず、その場で気付けるように。
+					.setValue(s.rootFolderId);
+				let changing = false;
+				// Commit after editing, never save a partially typed or inaccessible folder ID.
 				text.inputEl.addEventListener("blur", async () => {
-					const id = s.rootFolderId;
-					if (!id || s.rootFolderName) return;
+					const id = extractFolderId(text.getValue());
+					if (changing || !id || (id === s.rootFolderId && id === this.plugin.index.data.rootFolderId)) return;
+					changing = true;
+					text.setDisabled(true);
 					try {
-						const meta = await this.plugin.drive.getMeta(
-							id,
-							"id,name,mimeType,trashed"
-						);
-						if (meta.trashed || meta.mimeType !== FOLDER_MIME) {
-							new Notice(t.rootNotFolder(id), 12000);
-							return;
-						}
-						s.rootFolderName = meta.name;
-						await this.plugin.saveSettings();
+						await this.plugin.engine.changeDriveFolder(id);
 						this.display();
 					} catch (e) {
 						new Notice(
 							t.rootResolveFailed(e instanceof Error ? e.message : String(e)),
 							12000
 						);
-					}
+					} finally { changing = false; text.setDisabled(false); }
 				});
 				text.inputEl.addClass("gdsync-wide-input");
 			})
@@ -305,14 +289,10 @@ export class GdsyncSettingTab extends PluginSettingTab {
 						const folders = await this.plugin.drive.listAllFolders();
 						const choices = buildFolderChoices(folders);
 						new DriveFolderSuggestModal(this.app, choices, async (c) => {
-							if (!this.plugin.engine.canChangeTarget()) { new Notice(t.targetLocked); return; }
-							s.rootFolderId = c.id;
-							s.rootFolderName = c.path;
-							this.plugin.index.reset(s.rootFolderId);
-							this.plugin.index.data.mountBase = this.plugin.engine.basePath();
-							await this.plugin.index.flush();
-							await this.plugin.saveSettings();
-							this.display();
+							try {
+								await this.plugin.engine.changeDriveFolder(c.id, c.path);
+								this.display();
+							} catch (error) { new Notice(t.rootResolveFailed(String(error)), 15000); }
 						}).open();
 					} catch (e) {
 						new Notice(
@@ -330,13 +310,10 @@ export class GdsyncSettingTab extends PluginSettingTab {
 			.setDesc(t.mirrorBaseDesc)
 			.addText((text) =>
 				text.setValue(s.baseFolder).onChange(async (v) => {
-					if (!this.plugin.engine.canChangeTarget()) { new Notice(t.targetLocked); return; }
+					if (v.trim() === s.baseFolder) return;
 					if (!validPath(v.trim())) return;
-					s.baseFolder = v.trim() || "GDrive";
-					this.plugin.index.data.mountBase = s.mountMode === "vaultRoot" ? "" : s.baseFolder;
-					this.plugin.index.markDirty();
-					await this.plugin.index.flush();
-					await this.plugin.saveSettings();
+					try { await this.plugin.engine.changeMount(s.mountMode, v.trim()); }
+					catch (error) { text.setValue(s.baseFolder); new Notice(String(error), 15000); }
 				})
 			);
 
@@ -344,12 +321,9 @@ export class GdsyncSettingTab extends PluginSettingTab {
 			.addDropdown((drop) => drop.addOption("subfolder", t.mountSubfolder)
 				.addOption("vaultRoot", t.mountRoot).setValue(s.mountMode)
 				.onChange(async (value) => {
-					if (!this.plugin.engine.canChangeTarget()) { new Notice(t.targetLocked); drop.setValue(s.mountMode); return; }
-					s.mountMode = value === "vaultRoot" ? "vaultRoot" : "subfolder";
-					this.plugin.index.data.mountBase = this.plugin.engine.basePath();
-					this.plugin.index.markDirty();
-					await this.plugin.index.flush();
-					await this.plugin.saveSettings();
+					if (value === s.mountMode) return;
+					try { await this.plugin.engine.changeMount(value === "vaultRoot" ? "vaultRoot" : "subfolder", s.baseFolder); }
+					catch (error) { drop.setValue(s.mountMode); new Notice(String(error), 15000); }
 				}));
 
 		new Setting(containerEl)
