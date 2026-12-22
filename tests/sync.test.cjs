@@ -133,6 +133,7 @@ async function fixture(initial = {}, mode = 'subfolder') {
 		getMeta: async id => ({ id, mimeType: 'application/vnd.google-apps.folder', parents: [], name: 'root' }),
 		getStartPageToken: async () => 'start', listAll: async () => [],
 		listChanges: async () => ({ changes: [], newStartPageToken: 'next' }),
+		getConditionalFileVersion: async () => null,
 		upload: async p => ({ id: p.fileId ?? p.creationId ?? 'new', md5Checksum: 'uploaded', size: String(p.data.byteLength) }),
 		download: async () => bytes('remote'), trash: async () => {}, patchMeta: async () => ({}),
 	};
@@ -285,6 +286,49 @@ test('idle auditing advances in bounded batches and stops when paused', async (c
 	const beforePause = reads;
 	await f.engine.auditLocalInBackground();
 	assert.equal(reads, beforePause);
+});
+
+test('background verification skips thousands of stubs and shows the real content count', async (ctx) => {
+	const f = await fixture({ 'GDrive/cached.md': 'base' });
+	ctx.after(f.close);
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	f.track('cached.md', { hydratedMd5: hash, remoteMd5: hash, localMd5: hash, syncState: 'clean' });
+	for (let i = 0; i < 12149; i++) {
+		const rel = 'stub-' + i + '.md';
+		f.files.set('GDrive/' + rel, new TFile('GDrive/' + rel));
+		f.track(rel, { hydrated: false, remoteSize: 4, hydratedMd5: undefined, syncState: 'clean' });
+	}
+	await f.engine.syncNow();
+	let reads = 0;
+	const read = f.ops.readBinary.bind(f.ops);
+	f.ops.readBinary = async file => { reads++; return read(file); };
+	// A missed event which put real bytes in an unhydrated stub still needs examination.
+	const edited = f.files.get('GDrive/stub-0.md');
+	edited.data = bytes('mine'); edited.stat.size = 4;
+	await f.engine.auditLocalInBackground();
+	assert.equal(reads, 2);
+	assert.equal(f.engine.audit, undefined);
+	assert.equal(f.index.getFile('stub-0.md').dirty, true);
+	assert.ok(f.engine.getDiagnostics().some(line => /Last background check: 2\/2 content reads/.test(line)));
+	assert.ok(f.engine.getDiagnostics().includes('stub-0.md'));
+});
+
+test('background progress is visible in the status bar while foreground sync is idle', async (ctx) => {
+	const f = await fixture();
+	ctx.after(f.close);
+	const hash = require('../src/content-md5.ts').md5Hex(bytes('base'));
+	for (let i = 0; i < 40; i++) {
+		const rel = i + '.md';
+		f.put('GDrive/' + rel, 'base');
+		f.track(rel, { hydratedMd5: hash, remoteMd5: hash, localMd5: hash, syncState: 'clean' });
+	}
+	const labels = [];
+	f.status.el = { setText: label => labels.push(label) };
+	await f.engine.syncNow();
+	await f.engine.auditLocalInBackground();
+	assert.match(labels.at(-1), /Background content check: .*\/40 candidates/);
+	await f.engine.setPaused(true);
+	assert.doesNotMatch(labels.at(-1), /Background content check/);
 });
 
 test('prefetched changes are discarded if local structural changes are sent', async (ctx) => {
@@ -1020,6 +1064,89 @@ for (const [platform, isMobile] of [['Windows', false], ['Android', true]]) test
 		assert.equal(e.dirty, false);
 		assert.equal(f.index.dirtyPaths().length, 0);
 	} finally { obsidian.Platform = previousPlatform; f.close(); }
+});
+
+test('Writing Ex merges and uploads with a v2 conditional version when v3 supplies no ETag', async (ctx) => {
+	const { md5Hex } = require('../src/content-md5.ts');
+	const { WRITING_EX_LEDGER } = require('../src/writing-ex-ledger.ts');
+	const { ApiError } = require('../src/drive-client.ts');
+	const path = 'GDrive/' + WRITING_EX_LEDGER;
+	const make = ids => JSON.stringify({ version: 2, projects: ids.map(id => ({ id, name: id, status: 'active', files: [] })), serials: [], deletedProjects: [], deletedSerials: [] });
+	const base = make(['shared']);
+	const f = await fixture({ [path]: base });
+	ctx.after(f.close);
+	const baseHash = md5Hex(bytes(base));
+	const e = f.track(WRITING_EX_LEDGER, { syncState: 'clean', hydratedMd5: baseHash, remoteMd5: baseHash, localMd5: baseHash });
+	let remote = base;
+	let version = '"A"';
+	f.drive.getMeta = async () => ({ id: e.fileId, size: String(bytes(remote).byteLength), md5Checksum: md5Hex(bytes(remote)) });
+	f.drive.download = async () => bytes(remote);
+	let versionMismatch = true, rejected = false;
+	f.drive.getConditionalFileVersion = async () => ({
+		etag: version, md5Checksum: versionMismatch ? 'different-from-v3-observation' : md5Hex(bytes(remote)),
+	});
+	const attempts = [];
+	f.drive.upload = async p => {
+		attempts.push(p);
+		assert.equal(p.ifMatch, undefined);
+		assert.equal(p.ifMatchV2, version);
+		if (!rejected) {
+			rejected = true;
+			version = '"B"';
+			remote = make(['shared', 'desktop', 'newer']);
+			throw new ApiError(412, 'Precondition failed');
+		}
+		remote = new TextDecoder().decode(p.data);
+		return { id: p.fileId, md5Checksum: md5Hex(p.data), size: String(p.data.byteLength) };
+	};
+	await f.engine.syncNow();
+	await f.app.vault.modifyBinary(f.files.get(path), bytes(make(['shared', 'laptop'])));
+	remote = make(['shared', 'desktop']);
+	await f.engine.syncNow();
+	await f.engine.syncNow();
+	assert.equal(attempts.length, 0);
+	assert.equal(e.ledgerMergePending, true);
+	assert.ok(JSON.parse(text(f.files.get(path))).projects.some(project => project.id === 'laptop'));
+	versionMismatch = false;
+	await f.engine.syncNow();
+	assert.equal(attempts.length, 1);
+	assert.equal(e.dirty, true);
+	assert.equal(e.ledgerMergePending, true);
+	// Re-read the new Drive revision, merge it and condition the next write on B.
+	await f.engine.syncNow();
+	await f.engine.syncNow();
+	assert.equal(attempts.length, 2);
+	assert.equal(attempts[1].ifMatchV2, '"B"');
+	assert.deepEqual(JSON.parse(remote).projects.map(p => p.id).sort(), ['desktop', 'laptop', 'newer', 'shared']);
+	assert.equal(text(f.files.get(path)), remote);
+	assert.equal(e.dirty, false);
+	assert.equal(e.ledgerMergePending, undefined);
+});
+
+test('v2 conditional media upload uses the checked ETag and refuses unavailable versions', async () => {
+	const { DriveClient } = require('../src/drive-client.ts');
+	const client = new DriveClient({});
+	const calls = [];
+	let valid = true;
+	client.call = async (params, transfer) => {
+		calls.push({ params, transfer });
+		if (params.method === 'PUT') return { json: { id: 'file-1', md5Checksum: 'uploaded', fileSize: '3', modifiedDate: '2026-12-22T00:00:00Z' } };
+		return { json: { id: 'file-1', md5Checksum: 'baseline', labels: { trashed: false }, etag: valid ? '"exact-tag"' : 'W/"weak"' } };
+	};
+	const version = await client.getConditionalFileVersion('file-1');
+	assert.deepEqual(version, { etag: '"exact-tag"', md5Checksum: 'baseline' });
+	assert.match(calls[0].params.url, /\/drive\/v2\/files\/file-1/);
+	const result = await client.upload({ fileId: 'file-1', ifMatchV2: version.etag, mimeType: 'application/json', data: bytes('abc') });
+	assert.equal(calls[1].params.method, 'PUT');
+	assert.equal(calls[1].params.headers['If-Match'], '"exact-tag"');
+	assert.match(calls[1].params.url, /\/upload\/drive\/v2\/files\/file-1\?uploadType=media&newRevision=true/);
+	assert.equal(calls[1].transfer, true);
+	assert.equal(result.size, '3');
+	assert.equal(result.modifiedTime, '2026-12-22T00:00:00Z');
+	valid = false;
+	assert.equal(await client.getConditionalFileVersion('file-1'), null);
+	await assert.rejects(client.upload({ fileId: 'file-1', ifMatchV2: 'W/"weak"', mimeType: 'application/json', data: bytes('abc') }));
+	assert.equal(calls.length, 3);
 });
 
 test('Writing Ex keeps conflicting edits and explicit deletion races for review', () => {

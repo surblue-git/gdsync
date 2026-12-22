@@ -157,7 +157,8 @@ export class SyncEngine {
 	private parentPaths = new Map<string, string | undefined>();
 	private yieldAt = 0;
 	private lastFullLocalCheck: number | undefined;
-	private audit: { files: TFile[]; cursor: number; failed: boolean } | undefined;
+	private audit: { files: TFile[]; cursor: number; checked: number; failed: boolean } | undefined;
+	private lastAudit: { checked: number; candidates: number; failed: boolean } | undefined;
 	private auditRunning = false;
 	private auditEnabled = false;
 	private disposed = false;
@@ -211,7 +212,11 @@ export class SyncEngine {
 			t.syncCounts(Object.keys(this.index.data.files).length, dirty.length,
 				this.index.data.incoming?.length ?? 0, this.locks.size),
 			t.syncRecovered(this.recovered),
-			...(this.audit ? [t.syncBackgroundCheck(this.audit.cursor, this.audit.files.length)] : []),
+			...(this.audit ? [t.syncBackgroundCheck(this.audit.cursor, this.audit.files.length),
+				t.syncBackgroundReads(this.audit.checked)] : this.lastAudit ? [
+				t.syncBackgroundLast(this.lastAudit.checked, this.lastAudit.candidates, this.lastAudit.failed)
+			] : []),
+			...(dirty.length ? [t.syncPendingFiles, ...dirty.slice(0, 8)] : []),
 			...(conflicts.length ? [t.syncConflictDetails(conflicts.length), ...conflicts.slice(0, 8)] : []),
 			...(this.lastError ? [this.lastError] : []),
 			...Object.values(this.index.data.incomingErrors ?? {}).slice(0, 8),
@@ -249,6 +254,7 @@ export class SyncEngine {
 		this.plugin.settings.syncPaused = paused;
 		this.lastFullLocalCheck = undefined;
 		this.audit = undefined;
+		this.status.setBackgroundCheck("");
 		if (paused) void this.queue.pause();
 		await this.plugin.saveSettings();
 		if (!paused) this.resumeQueue();
@@ -584,8 +590,19 @@ export class SyncEngine {
 		if (full) {
 			this.lastFullLocalCheck = Date.now();
 			this.audit = undefined;
+			this.status.setBackgroundCheck("");
 			this.auditEnabled = true;
 		}
+	}
+
+	/** Select registered files whose local bytes can actually be checked. */
+	private auditTarget(file: TFile): { rel: string; entry: IndexEntry } | undefined {
+		const rel = this.toRel(file.path);
+		if (!rel || this.isExcluded(rel) || this.ops.getFile(file.path) !== file) return undefined;
+		const entry = this.index.getFile(rel);
+		if (!entry || entry.recoveryOnly || entry.dirty || !entry.fileId ||
+			(!entry.hydrated && file.stat.size === 0) || (entry.hydrated && !entry.hydratedMd5)) return undefined;
+		return { rel, entry };
 	}
 
 	/** Verify clean files in short idle batches. Never clear dirty state here. */
@@ -595,26 +612,31 @@ export class SyncEngine {
 		if (!this.audit) {
 			if (this.lastFullLocalCheck !== undefined &&
 				Date.now() - this.lastFullLocalCheck < FULL_LOCAL_CHECK_INTERVAL_MS) return;
-			this.audit = { files: this.plugin.app.vault.getFiles(), cursor: 0, failed: false };
+			// Zero-byte placeholders require no content read. They must not consume
+			// the per-batch budget or inflate content-verification progress.
+			this.audit = {
+				files: this.plugin.app.vault.getFiles().filter(file => this.auditTarget(file)),
+				cursor: 0, checked: 0, failed: false,
+			};
 		}
 		const audit = this.audit;
 		this.auditRunning = true;
+		this.status.setBackgroundCheck(audit.files.length ? t.syncBackgroundCheck(audit.cursor, audit.files.length) : "");
 		const start = performance.now();
 		try {
 			for (let n = 0; n < LOCAL_AUDIT_BATCH_SIZE && audit.cursor < audit.files.length; n++) {
 				if (this.disposed || this.paused || this.isBusy() || this.audit !== audit ||
 					!this.plugin.isActive() || performance.now() - start >= LOCAL_AUDIT_SLICE_MS) break;
 				const file = audit.files[audit.cursor++];
-				const rel = this.toRel(file.path);
-				if (!rel || this.isExcluded(rel) || this.ops.getFile(file.path) !== file) continue;
-				const entry = this.index.getFile(rel);
-				if (!entry || entry.recoveryOnly || entry.dirty || !entry.fileId ||
-					(!entry.hydrated && file.stat.size === 0) || (entry.hydrated && !entry.hydratedMd5)) continue;
+				const target = this.auditTarget(file);
+				if (!target) continue;
+				const { rel, entry } = target;
 				// A per-file lock serializes auditing with download, eviction and upload.
 				try {
 					await this.withLock(rel, async () => {
 						if (this.disposed || this.paused || this.index.getFile(rel) !== entry ||
 							entry.dirty || this.ops.getFile(file.path) !== file || this.toRel(file.path) !== rel) return;
+						audit.checked++;
 						if (!await this.verifyLocalBaseline(rel, file, entry)) await this.index.flush();
 					});
 					// Let withLock remove its settled promise before testing whether the engine is idle again.
@@ -626,16 +648,19 @@ export class SyncEngine {
 			}
 			if (this.audit === audit && audit.cursor === audit.files.length) {
 				this.lastFullLocalCheck = audit.failed ? undefined : Date.now();
+				this.lastAudit = { checked: audit.checked, candidates: audit.files.length, failed: audit.failed };
 				this.audit = undefined;
 			}
 		} finally {
 			this.auditRunning = false;
+			this.status.setBackgroundCheck(this.audit ? t.syncBackgroundCheck(this.audit.cursor, this.audit.files.length) : "");
 		}
 	}
 
 	dispose(): void {
 		this.disposed = true;
 		this.audit = undefined;
+		this.status.setBackgroundCheck("");
 		this.queue.clear();
 	}
 
@@ -1434,6 +1459,8 @@ export class SyncEngine {
 			}
 			const transfer = this.status.uploadStarting(file.path);
 			let ifMatch: string | undefined;
+			let ifMatchV2: string | undefined;
+			let comparedRemoteMd5: string | undefined;
 			let ok: boolean | "matched" | "downloaded" = false;
 			try {
 				if (entry.fileId) {
@@ -1457,6 +1484,7 @@ export class SyncEngine {
 					if (!stillCurrent()) return false;
 					if (remote) {
 						ifMatch = remote.etag;
+						comparedRemoteMd5 = remote.md5Checksum;
 						if (remote.trashed) {
 							if (entry.ledgerMergePending) { this.pendingIssues.add(rel); return true; }
 							entry.creationId = undefined;
@@ -1504,10 +1532,31 @@ export class SyncEngine {
 						}
 					}
 				}
-				if (entry.ledgerMergePending && (!entry.fileId || !ifMatch)) {
-					this.pendingIssues.add(rel);
-					this.lastError = `${rel}: Driveの版を条件付きで更新できないため、統合済み台帳の送信を保留しました。`;
-					return true;
+				// An existing project ledger must never use an unconditional update.
+				if (entry.ledgerMergePending || (rel === WRITING_EX_LEDGER && entry.fileId)) {
+					if (!entry.fileId || !comparedRemoteMd5) {
+						this.pendingIssues.add(rel);
+						this.lastError = t.syncLedgerVersionUnavailable(rel);
+						return true;
+					}
+					if (!ifMatch || ifMatch.startsWith("W/")) {
+						ifMatch = undefined;
+						const version = await this.drive.getConditionalFileVersion(entry.fileId);
+						if (!stillCurrent()) return false;
+						if (!version) {
+							this.pendingIssues.add(rel);
+							this.lastError = t.syncLedgerVersionUnavailable(rel);
+							return true;
+						}
+						// Never use an ETag from a newer body than the one used for conflict resolution.
+						if (version.md5Checksum !== comparedRemoteMd5) {
+							this.lastError = t.syncChangedDuringUpload(rel);
+							return false;
+						}
+						ifMatchV2 = version.etag;
+					}
+					// Recheck this small JSON file immediately before the conditional write.
+					if (md5Hex(await this.ops.readBinary(file)) !== localMd5 || !stillCurrent()) return false;
 				}
 				const isNew = !entry.fileId;
 				const parentId = isNew
@@ -1546,6 +1595,7 @@ export class SyncEngine {
 				if (!stillCurrent()) return false;
 				const res = await this.drive.upload({
 					ifMatch,
+					ifMatchV2,
 					creationId: entry.creationId,
 					fileId: entry.fileId || undefined,
 					name: isNew ? file.name : undefined,
@@ -1553,6 +1603,10 @@ export class SyncEngine {
 					mimeType: mimeFor(file.extension),
 					data,
 				});
+				if (ifMatchV2 && (res.id !== entry.fileId || res.md5Checksum !== localMd5)) {
+					this.lastError = t.syncLedgerVersionUnavailable(rel);
+					return false; // An uncertain acknowledgement keeps the local ledger dirty.
+				}
 				// A user may rename/delete the file while the request is in flight.
 				const currentRel = this.toRel(file.path);
 				if (!currentRel || this.index.getFile(currentRel) !== entry) {

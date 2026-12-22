@@ -7,6 +7,8 @@ import { sanitizeName, legacySpacedName } from "./vault-ops";
 
 const API = "https://www.googleapis.com/drive/v3";
 const UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
+const V2_API = "https://www.googleapis.com/drive/v2";
+const V2_UPLOAD_API = "https://www.googleapis.com/upload/drive/v2";
 
 export const FOLDER_MIME = "application/vnd.google-apps.folder";
 export const GOOGLE_APPS_PREFIX = "application/vnd.google-apps.";
@@ -26,6 +28,8 @@ export class ApiError extends Error {
 
 export interface UploadParams {
 	ifMatch?: string;
+	/** A v2 ETag is only valid on the v2 conditional media endpoint. */
+	ifMatchV2?: string;
 	/** 既存ファイルの更新なら指定 (PATCH)、新規なら undefined (POST) */
 	fileId?: string;
 	creationId?: string;
@@ -190,6 +194,34 @@ export class DriveClient {
 		return { ...res.json, etag };
 	}
 
+	/** v3 can omit ETag. v2 returns the file version together with its content checksum. */
+	async getConditionalFileVersion(fileId: string): Promise<{ etag: string; md5Checksum: string } | null> {
+		const fields = encodeURIComponent("id,etag,md5Checksum,labels(trashed)");
+		const response = await this.call({ url: `${V2_API}/files/${encodeURIComponent(fileId)}?fields=${fields}` });
+		const file = response.json;
+		if (file.id !== fileId || file.labels?.trashed !== false ||
+			typeof file.etag !== "string" || !file.etag || file.etag.startsWith("W/") ||
+			typeof file.md5Checksum !== "string" || !file.md5Checksum) return null;
+		return { etag: file.etag, md5Checksum: file.md5Checksum };
+	}
+
+	private async uploadConditionalV2(p: UploadParams): Promise<DriveItemMeta> {
+		if (!p.fileId || !p.ifMatchV2 || p.ifMatch || p.ifMatchV2.startsWith("W/"))
+			throw new Error("A strong v2 ETag and existing file ID are required");
+		const fields = encodeURIComponent("id,etag,md5Checksum,fileSize,modifiedDate");
+		// newRevision retains the previous version. If-Match rejects a concurrent
+		// write at the server, including a second writer using the same predecessor.
+		const response = await this.call({
+			url: `${V2_UPLOAD_API}/files/${encodeURIComponent(p.fileId)}?uploadType=media&newRevision=true&fields=${fields}`,
+			method: "PUT",
+			headers: { "If-Match": p.ifMatchV2 },
+			contentType: p.mimeType,
+			body: p.data,
+		}, true);
+		const meta = response.json;
+		return { ...meta, size: meta.fileSize, modifiedTime: meta.modifiedDate };
+	}
+
 	async download(fileId: string): Promise<ArrayBuffer> {
 		const res = await this.call({
 			url: `${API}/files/${fileId}?alt=media`,
@@ -198,6 +230,7 @@ export class DriveClient {
 	}
 
 	async upload(p: UploadParams): Promise<DriveItemMeta> {
+		if (p.ifMatchV2 !== undefined) return this.uploadConditionalV2(p);
 		const metadata: Record<string, unknown> = {};
 		if (!p.fileId && p.creationId) metadata.id = p.creationId;
 		if (p.name) metadata.name = p.name;

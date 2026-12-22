@@ -48,6 +48,7 @@ export class StatusDisplay {
 	private downloading = new Map<string, string>();
 	private nextTransfer = 0;
 	private pendingText: string | null = null;
+	private backgroundCheck = "";
 	private syncStep = "";
 	private showSyncNotice = false;
 	private syncOverride = "";
@@ -190,6 +191,12 @@ export class StatusDisplay {
 		this.render();
 	}
 
+	setBackgroundCheck(text: string): void {
+		if (text === this.backgroundCheck) return;
+		this.backgroundCheck = text;
+		this.render();
+	}
+
 	setSyncStep(step: string): void {
 		this.syncStep = step;
 		if (this.cycleRunning) this.render();
@@ -244,11 +251,12 @@ export class StatusDisplay {
 			this.renderActivity(t.downloading(this.activeDownload));
 			return;
 		}
-		if (this.cycleRunning) {
+		if (this.cycleRunning || this.syncOverride) {
 			this.renderActivity(this.syncOverride || this.syncStep || t.syncing);
 			return;
 		}
-		this.set(this.pendingText ?? (this.offline ? t.offlineUploadPending : ""));
+		const pending = this.pendingText ?? (this.offline ? t.offlineUploadPending : "");
+		this.set([pending, this.backgroundCheck].filter(Boolean).join(" / "));
 	}
 
 	private renderActivity(text: string): void {
