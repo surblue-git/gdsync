@@ -101,7 +101,7 @@ Use **Check attachment links** to find missing, out-of-scope, or unsent attachme
 
 Live activity and manual completion summaries remain available. Completion refers to this device and Drive, not delivery to every other device. Unsent files, structure operations and unapplied incoming changes produce a pending summary instead of success. Failed incoming changes are persisted for retry; reserved Drive IDs prevent duplicate creation after a lost response. Checkpoints preserve the sync index across interrupted writes.
 
-The first synchronization after updating to 0.9.15 inventories the selected Drive folder again, restores missing registrations, and saves the previous index under `inventory-backup/`. Periodic inventories and the manual full scan also check for omissions. The recovery screen diagnoses pending files, backs up both versions and the index under `recovery-backup/`, and requires individual selection for divergent content. Updates to existing Drive files use a verified revision.
+The first synchronization after updating to 0.9.16 inventories the selected Drive folder again, restores missing registrations, and saves the previous index under `inventory-backup/`. Periodic inventories and the manual full scan also check for omissions. The recovery screen diagnoses pending files, backs up both versions and the index under `recovery-backup/`, and requires individual selection for divergent content. Updates to existing Drive files use a verified revision.
 
 Connection codes no longer replace an existing target or local mount layout. Resetting the index resets the change cursor while retaining stub identities and content baselines.
 
