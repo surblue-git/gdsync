@@ -12,6 +12,7 @@ import { t } from "./i18n";
 import type GdsyncPlugin from "./main";
 import { DriveItemMeta } from "./types";
 import { validPath } from "./sync-paths";
+import { RecoveryModal } from "./recovery-modal";
 
 interface FolderChoice {
 	id: string;
@@ -456,7 +457,9 @@ export class GdsyncSettingTab extends PluginSettingTab {
 					]).open();
 				}).open();
 			}));
-
+		new Setting(containerEl).setName("未送信ファイルの一括対処")
+			.setDesc("空ファイル・同じ内容の競合をまとめて修復し、異なる内容は個別に確認できます。両側の内容と同期記録を退避します。一時停止中も利用できます。")
+			.addButton(button => button.setButtonText("確認する").onClick(() => new RecoveryModal(this.plugin).open()));
 		new Setting(containerEl).setName(t.diagnoseLinks).addButton((button) =>
 			button.setButtonText(t.btnRun).onClick(async () => {
 				const issues = await this.plugin.engine.diagnoseAttachments();

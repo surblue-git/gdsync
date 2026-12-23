@@ -25,3 +25,8 @@ export function protectedPath(path: string, configDir: string): boolean {
 	return path.split("/").some((p) => p.startsWith(".")) ||
 		path === configDir || path.startsWith(configDir + "/");
 }
+
+/** IDs embedded in GDSync aliases, including aliases with an extra ordinal. */
+export function driveAliasId(name: string): string | undefined {
+	return / \(Drive ([a-zA-Z0-9_-]+)\)(?: \([1-9][0-9]*\))?(?:\.[^.]*)?$/.exec(name)?.[1];
+}

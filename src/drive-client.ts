@@ -124,28 +124,41 @@ export class DriveClient {
 		return res.json.user;
 	}
 
-	/** マイドライブ全体のファイル/フォルダ一覧（ページング吸収）。onPage は進捗通知用 */
+	/** Inventory the configured subtree in parent batches. Capture the changes cursor before calling this. */
 	async listAll(
 		onPage?: (count: number) => void,
-		checkpoint?: () => void
+		checkpoint?: () => void,
+		rootId?: string
 	): Promise<DriveItemMeta[]> {
 		const items: DriveItemMeta[] = [];
-		let pageToken: string | undefined;
+		const seen = new Set<string>();
+		const folders = rootId ? [rootId] : [];
+		if (rootId) seen.add(rootId);
+		let cursor = 0;
 		do {
-			checkpoint?.();
-			const params = new URLSearchParams({
-				q: "trashed=false",
-				fields: `nextPageToken,files(${FILE_FIELDS})`,
-				pageSize: "1000",
-				spaces: "drive",
-			});
-			if (pageToken) params.set("pageToken", pageToken);
-			const res = await this.call({ url: `${API}/files?${params.toString()}` });
-			const data = res.json;
-			for (const f of data.files || []) items.push(f as DriveItemMeta);
-			pageToken = data.nextPageToken;
-			if (onPage) onPage(items.length);
-		} while (pageToken);
+			const parents = folders.slice(cursor, cursor + 20);
+			cursor += parents.length;
+			const query = rootId ? `trashed=false and (${parents.map(id => `'${id.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}' in parents`).join(" or ")})` : "trashed=false";
+			let pageToken: string | undefined;
+			const tokens = new Set<string>();
+			do {
+				checkpoint?.();
+				const params = new URLSearchParams({ q: query, fields: `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`, pageSize: "1000", spaces: "drive" });
+				if (pageToken) params.set("pageToken", pageToken);
+				const { json: data } = await this.call({ url: `${API}/files?${params.toString()}` });
+				if (data.incompleteSearch) throw new Error("Google Drive returned an incomplete file inventory");
+				for (const f of (data.files ?? []) as DriveItemMeta[]) {
+					if (seen.has(f.id)) continue;
+					seen.add(f.id);
+					items.push(f);
+					if (rootId && f.mimeType === FOLDER_MIME && !f.trashed && !f.name.startsWith(".")) folders.push(f.id);
+				}
+				pageToken = data.nextPageToken;
+				if (pageToken && tokens.has(pageToken)) throw new Error("Google Drive repeated an inventory page");
+				if (pageToken) tokens.add(pageToken);
+				onPage?.(items.length);
+			} while (pageToken);
+		} while (rootId && cursor < folders.length);
 		return items;
 	}
 
@@ -157,10 +170,11 @@ export class DriveClient {
 		do {
 			const params = new URLSearchParams({
 				q: `'${escape(parentId)}' in parents${includeLegacy ? "" : ` and name='${escape(name)}'`} and trashed=false`,
-				fields: `nextPageToken,files(${FILE_FIELDS})`, pageSize: "1000", spaces: "drive",
+				fields: `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`, pageSize: "1000", spaces: "drive",
 			});
 			if (pageToken) params.set("pageToken", pageToken);
 			const result = await this.call({ url: `${API}/files?${params.toString()}` });
+			if (result.json.incompleteSearch) throw new Error("Google Drive returned an incomplete name lookup");
 			items.push(...(result.json.files ?? []));
 			pageToken = result.json.nextPageToken;
 		} while (pageToken);

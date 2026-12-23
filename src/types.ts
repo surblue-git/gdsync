@@ -187,6 +187,11 @@ export interface GdsyncIndex {
 	rootFolderId: string;
 	changesPageToken: string | null;
 	lastFullScan: number;
+	/** Set only by a complete inventory of the configured Drive subtree. */
+	inventoryVersion?: number;
+	inventoryFileCount?: number;
+	/** Indexed items absent from the inventory whose deletion could not be verified. */
+	inventoryUnverified?: string[];
 	mountBase?: string;
 	/** Durable changes received but not yet applied. */
 	incoming?: DriveChange[];

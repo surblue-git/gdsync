@@ -122,7 +122,7 @@ export class FileIndex {
 
 	setFile(path: string, entry: IndexEntry): void {
 		const old = this.data.files[path];
-		if (old?.fileId && old.fileId !== entry.fileId) this.byId.delete(old.fileId);
+		if (old?.fileId && old.fileId !== entry.fileId && this.byId.get(old.fileId) === path) this.byId.delete(old.fileId);
 		this.data.files[path] = entry;
 		if (entry.fileId) this.byId.set(entry.fileId, path);
 		this.markDirty();
@@ -130,7 +130,7 @@ export class FileIndex {
 
 	deleteFile(path: string): void {
 		const old = this.data.files[path];
-		if (old?.fileId) this.byId.delete(old.fileId);
+		if (old?.fileId && this.byId.get(old.fileId) === path) this.byId.delete(old.fileId);
 		delete this.data.files[path];
 		this.markDirty();
 	}
@@ -152,7 +152,7 @@ export class FileIndex {
 
 	setFolder(path: string, id: string): void {
 		const old = this.data.folders[path];
-		if (old) this.byId.delete(old);
+		if (old && this.byId.get(old) === path) this.byId.delete(old);
 		this.data.folders[path] = id;
 		if (id) this.byId.set(id, path);
 		this.markDirty();
@@ -160,7 +160,7 @@ export class FileIndex {
 
 	deleteFolder(path: string): void {
 		const old = this.data.folders[path];
-		if (old) this.byId.delete(old);
+		if (old && this.byId.get(old) === path) this.byId.delete(old);
 		delete this.data.folders[path];
 		if (this.data.folderCreationIds) delete this.data.folderCreationIds[path];
 		this.markDirty();
@@ -218,7 +218,12 @@ export class FileIndex {
 
 	/** fileId/folderId からパスを引く（changes 適用用） */
 	pathById(id: string): string | undefined {
-		return this.byId.get(id);
+		const path = this.byId.get(id);
+		if (path === undefined || this.data.files[path]?.fileId === id || this.data.folders[path] === id) return path;
+		// Callers sometimes mutate an IndexEntry in place before saving it.
+		// Never return a stale identity that could create a duplicate or target another file.
+		this.byId.delete(id);
+		return undefined;
 	}
 
 	dirtyPaths(): string[] {

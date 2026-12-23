@@ -23,3 +23,8 @@
 	white-space: pre-wrap;
 	overflow-wrap: anywhere;
 }
+
+.gdsync-recovery-list .setting-item-info {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}

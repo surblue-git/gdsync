@@ -14,13 +14,14 @@ import { DriveChange, DriveItemMeta, IndexEntry } from "./types";
 import { UploadQueue } from "./upload-queue";
 import { sanitizeName, legacySpacedName, VaultOps } from "./vault-ops";
 import type GdsyncPlugin from "./main";
-import { mountBase, relativePath, vaultPath, protectedPath } from "./sync-paths";
+import { mountBase, relativePath, vaultPath, protectedPath, driveAliasId } from "./sync-paths";
 import type { MountMode } from "./sync-paths";
 import { attachmentReferences, freshLinkCache, invalidateLinkCache } from "./attachment-links";
 import { MountMigration } from "./mount-migration";
 import { RootRebuild } from "./root-rebuild";
 import { md5Hex, md5HexCooperative } from "./content-md5";
 import { MAX_LEDGER_BYTES, mergeWritingExLedger, WRITING_EX_LEDGER } from "./writing-ex-ledger";
+import { PendingRecovery, RecoveryPlan, RecoveryProgress, RecoveryResult } from "./pending-recovery";
 
 const MIME_BY_EXT: Record<string, string> = {
 	md: "text/markdown",
@@ -80,7 +81,7 @@ function driveAliasName(name: string, id: string): string {
 }
 
 /** Older scans used ordinal aliases; keep their ID binding until explicitly repaired. */
-function legacyDriveAlias(alias: string, name: string): boolean {
+export function legacyDriveAlias(alias: string, name: string): boolean {
 	const dot = name.lastIndexOf(".");
 	const stem = dot > 0 ? name.slice(0, dot) : name;
 	const ext = dot > 0 ? name.slice(dot) : "";
@@ -125,6 +126,8 @@ function yieldToUI(): Promise<void> {
 const FULL_LOCAL_CHECK_INTERVAL_MS = 10 * 60 * 1000;
 const LOCAL_AUDIT_BATCH_SIZE = 32;
 const LOCAL_AUDIT_SLICE_MS = 40;
+const INVENTORY_VERSION = 1;
+const INVENTORY_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 
 type DriveChanges = Awaited<ReturnType<DriveClient["listChanges"]>>;
 type PrefetchedChanges = {
@@ -134,6 +137,7 @@ type PrefetchedChanges = {
 };
 
 class SyncPausedError extends Error {}
+class RemoteAliasError extends Error {}
 
 export class SyncEngine {
 	queue: UploadQueue;
@@ -148,6 +152,7 @@ export class SyncEngine {
 	private pendingIssues = new Set<string>();
 	private openAttachments = new Set<string>();
 	private migrationRunning = false;
+	private recoveryRunning = false;
 	private step = "";
 	private stepAt = 0;
 	private recovered = 0;
@@ -211,6 +216,10 @@ export class SyncEngine {
 			...(snap.currentFile ? [snap.currentFile] : []),
 			t.syncCounts(Object.keys(this.index.data.files).length, dirty.length,
 				this.index.data.incoming?.length ?? 0, this.locks.size),
+			...(this.index.data.inventoryVersion === INVENTORY_VERSION ? [
+				t.syncInventoryCount(this.index.data.inventoryFileCount ?? 0),
+				...(this.index.data.inventoryUnverified?.length ? [t.syncInventoryUnverified(this.index.data.inventoryUnverified.length), ...this.index.data.inventoryUnverified.slice(0, 5)] : []),
+			] : [t.syncInventoryRequired]),
 			t.syncRecovered(this.recovered),
 			...(this.audit ? [t.syncBackgroundCheck(this.audit.cursor, this.audit.files.length),
 				t.syncBackgroundReads(this.audit.checked)] : this.lastAudit ? [
@@ -249,7 +258,7 @@ export class SyncEngine {
 
 	/** Persist the pause immediately; finish any in-flight write before allowing relocation. */
 	async setPaused(paused: boolean): Promise<void> {
-		if (this.migrationRunning) throw new Error(t.syncAlreadyRunning);
+		if (this.migrationRunning || this.recoveryRunning) throw new Error(t.syncAlreadyRunning);
 		if (!paused && this.isBusy()) throw new Error(t.syncStopping);
 		this.plugin.settings.syncPaused = paused;
 		this.lastFullLocalCheck = undefined;
@@ -273,7 +282,7 @@ export class SyncEngine {
 	}
 
 	private resumeQueue(): void {
-		if (!this.paused) this.queue.resume();
+		if (!this.paused && this.index.data.inventoryVersion === INVENTORY_VERSION) this.queue.resume();
 	}
 
 	// ---------------- パスヘルパー ----------------
@@ -410,6 +419,52 @@ export class SyncEngine {
 		return this.scanning || this.syncing || this.migrating || this.migrationRunning || !!this.opsTask || this.locks.size > 0 || this.folderTasks.size > 0;
 	}
 
+	private async runPendingRecovery<T>(work: (recovery: PendingRecovery) => Promise<T>): Promise<T> {
+		this.assertTarget();
+		if (this.isBusy()) throw new Error(t.syncAlreadyRunning);
+		this.syncing = this.recoveryRunning = true;
+		try {
+			await this.queue.pause();
+			await Promise.all(Array.from(this.locks.values()));
+			// Diagnosis must not use parentPathOf(): that normal-sync helper can create folders.
+			const checkedFolders = new Map<string, Promise<boolean>>();
+			const verifyFolder = async (path: string, id: string | undefined): Promise<boolean> => {
+				if (!path) return id === this.plugin.settings.rootFolderId;
+				if (!id || this.index.getFolderId(path) !== id) return false;
+				let request = checkedFolders.get(path);
+				if (!request) {
+					request = (async () => {
+						const folder = await this.drive.getMeta(id, "id,name,mimeType,parents,trashed");
+						const name = sanitizeName(folder.name);
+						return folder.id === id && !folder.trashed && folder.mimeType === FOLDER_MIME &&
+							(baseName(path) === name || baseName(path) === driveAliasName(name, id) || legacyDriveAlias(baseName(path), name)) &&
+							await verifyFolder(parentOf(path), folder.parents?.[0]);
+					})();
+					checkedFolders.set(path, request);
+				}
+				return request;
+			};
+			const recovery = new PendingRecovery(this.plugin, this.drive, async (rel, meta) => {
+				const name = sanitizeName(meta.name);
+				return (baseName(rel) === name || baseName(rel) === legacySpacedName(meta.name) || isDriveAlias(baseName(rel), name, meta.id) ||
+					(this.index.pathById(meta.id) === rel && legacyDriveAlias(baseName(rel), name))) &&
+					await verifyFolder(parentOf(rel), meta.parents?.[0]);
+			}, rel => this.isExcluded(rel));
+			return await work(recovery);
+		} finally {
+			this.syncing = this.recoveryRunning = false;
+			this.resumeQueue();
+		}
+	}
+
+	inspectPendingRecovery(progress?: RecoveryProgress): Promise<RecoveryPlan> {
+		return this.runPendingRecovery(recovery => recovery.inspect(progress));
+	}
+
+	restorePendingFromDrive(plan: RecoveryPlan, selected: string[], progress?: RecoveryProgress, allowDriveRepair = false): Promise<RecoveryResult> {
+		return this.runPendingRecovery(recovery => recovery.apply(plan, selected, progress, allowDriveRepair));
+	}
+
 	private rememberLocal(file: TFile, entry: IndexEntry): void {
 		entry.localMtime = file.stat.mtime;
 		entry.localSize = file.stat.size;
@@ -431,7 +486,7 @@ export class SyncEngine {
 	/** Escape a broken sync without uploading old edits, deletes or empty stubs. */
 	private async rebuildDevice(base?: string): Promise<string> {
 		if (!this.index.ready) throw new Error("GDSync: 同期記録の初期化を待ってから実行してください。");
-		if (this.migrationRunning) throw new Error(t.syncAlreadyRunning);
+		if (this.migrationRunning || this.recoveryRunning) throw new Error(t.syncAlreadyRunning);
 		if (!this.plugin.settings.rootFolderId) throw new Error(t.noFolderSelected);
 		this.migrationRunning = true;
 		this.plugin.settings.syncPaused = true;
@@ -871,17 +926,35 @@ export class SyncEngine {
 				}
 				throw e;
 			}
+			if (this.index.data.changesPageToken && this.index.data.inventoryVersion !== INVENTORY_VERSION) {
+				// Keep the old partial checkpoint independently of the rolling index.json.bak.
+				const adapter = this.plugin.app.vault.adapter;
+				const directory = `${this.plugin.manifest.dir}/inventory-backup`;
+				if (!await adapter.exists(directory)) await adapter.mkdir(directory);
+				const path = `${directory}/${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
+				const snapshot = JSON.stringify(this.index.data);
+				await adapter.write(path, snapshot);
+				if (await adapter.read(path) !== snapshot) throw new Error(t.indexRecoveryFailed);
+			}
 			// An invalid root must not populate an otherwise empty local checkpoint.
 			await this.reconcileLocal();
 			this.setStep(t.syncScanning);
 			this.status.progress(t.listingDriveFiles);
+			const scanRevision = this.structureRevision;
+			const checkInventory = () => {
+				this.checkpoint();
+				this.assertTarget();
+				if (this.structureRevision !== scanRevision) throw new Error(t.syncLocalChanged(this.basePath()));
+			};
 			// リスト取得前にトークンを確保 → スキャン中の変更を取りこぼさない
 			const startToken = await this.drive.getStartPageToken();
 			const items = await this.drive.listAll((count) =>
 				this.status.progress(t.listingDriveFilesCount(count)),
-				() => this.checkpoint()
+				checkInventory, s.rootFolderId
 			);
-			this.checkpoint();
+			checkInventory();
+			this.parentMetas.clear();
+			this.parentPaths.clear();
 
 			// parents ポインタからツリー再構成（BFS）
 			const children = new Map<string, DriveItemMeta[]>();
@@ -899,11 +972,16 @@ export class SyncEngine {
 
 			const remoteFiles = new Map<string, DriveItemMeta>(); // rel → meta
 			const remoteFolders = new Map<string, string>(); // rel → id
+			const remoteIds = new Set<string>();
+			const pendingIds = new Set(this.index.data.pendingOps.map(op => op.fileId));
+			const deferredFolders: DriveChange[] = [];
+			const scanIncoming = new Map((this.index.data.incoming ?? []).map(change => [change.fileId, change]));
 			const queue: Array<{ id: string; rel: string }> = [
 				{ id: s.rootFolderId, rel: "" },
 			];
 			for (let cursor = 0; cursor < queue.length; cursor++) {
 				await this.checkpointUI();
+				checkInventory();
 				const cur = queue[cursor];
 				const kids = (children.get(cur.id) || []).sort((a, b) => a.id.localeCompare(b.id));
 				const usedNames = new Set<string>();
@@ -916,6 +994,7 @@ export class SyncEngine {
 				}
 				for (const kid of kids) {
 					if (kid.trashed) continue;
+					if (remoteIds.has(kid.id)) continue;
 					const isFolder = kid.mimeType === FOLDER_MIME;
 					{
 						if (!isFolder && kid.mimeType.startsWith(GOOGLE_APPS_PREFIX)) continue;
@@ -926,11 +1005,11 @@ export class SyncEngine {
 						const canonical = joinPath(cur.rel, name);
 						const known = this.index.pathById(kid.id);
 						const alias = driveAliasName(name, kid.id);
-						const occupantId = isFolder ? this.index.getFolderId(canonical) : this.index.getFile(canonical)?.fileId;
+						const occupantId = this.index.getFolderId(canonical) || this.index.getFile(canonical)?.fileId;
 						if (known && parentOf(known) === cur.rel && (legacyDriveAlias(baseName(known), name) ||
 							baseName(known) === legacySpacedName(kid.name) || isDriveAlias(baseName(known), name, kid.id))) name = baseName(known);
-						else if (occupantId && occupantId !== kid.id &&
-							kids.some(sibling => sibling.id === occupantId && sanitizeName(sibling.name) === name)) name = alias;
+						else if ((occupantId && occupantId !== kid.id) ||
+							(isFolder ? !!this.ops.getFile(this.toVault(canonical)) : !!this.ops.getFolder(this.toVault(canonical)))) name = alias;
 					}
 					const nameTaken = (candidate: string) => {
 						const key = candidate.toLowerCase();
@@ -943,9 +1022,18 @@ export class SyncEngine {
 						name = ordinalName(name, n);
 					}
 					usedNames.add(name.toLowerCase());
-					const rel = joinPath(cur.rel, name);
+					let rel = joinPath(cur.rel, name);
 					if (this.isExcluded(rel)) continue;
+					remoteIds.add(kid.id);
+					const known = this.index.pathById(kid.id);
+					if (pendingIds.has(kid.id) && !known) continue;
 					if (isFolder) {
+						// Keep a known folder identity and its local descendants until the change
+						// can be applied by the normal structure handler. Never bind the same ID twice.
+						if (known && known !== rel && this.index.getFolderId(known) === kid.id) {
+							if (!pendingIds.has(kid.id)) deferredFolders.push({ fileId: kid.id, file: kid, removed: false });
+							rel = known;
+						}
 						remoteFolders.set(rel, kid.id);
 						queue.push({ id: kid.id, rel });
 					} else {
@@ -972,20 +1060,35 @@ export class SyncEngine {
 			);
 			for (const rel of sortedFolders) {
 				await this.checkpointUI();
+				checkInventory();
+				const id = remoteFolders.get(rel)!;
+				const known = this.index.pathById(id);
+				const occupied = this.index.getFolderId(rel);
+				if ((known !== undefined && known !== rel) || (occupied && occupied !== id)) throw new Error(t.syncLocalChanged(rel));
 				await this.ops.ensureFolder(this.toVault(rel));
-				this.index.setFolder(rel, remoteFolders.get(rel)!);
+				checkInventory();
+				this.index.setFolder(rel, id);
+				if (!pendingIds.has(id)) scanIncoming.delete(id);
 			}
+			for (const change of deferredFolders) scanIncoming.set(change.fileId, change);
 
 			const maxSize = s.maxFileSizeMB * 1024 * 1024;
 			let created = 0;
 			let failed = 0;
 			let firstError: string | null = null;
-			const alternatePaths = new Set<string>();
 			let i = 0;
 			for (const [rel, meta] of remoteFiles) {
 				await this.checkpointUI();
+				checkInventory();
 				i++;
 				try {
+					if (pendingIds.has(meta.id)) continue;
+					const known = this.index.pathById(meta.id);
+					if (known && known !== rel) {
+						await this.applyChange({ fileId: meta.id, file: meta, removed: false });
+						scanIncoming.delete(meta.id);
+						continue;
+					}
 					let existing = this.index.getFile(rel);
 					if (!existing && this.ops.getFile(this.toVault(rel))) {
 						this.trackNewLocalFile(rel);
@@ -1009,30 +1112,13 @@ export class SyncEngine {
 						const localFile = this.ops.getFile(this.toVault(rel));
 						if (existing.fileId !== meta.id) {
 							await this.applyChange({ fileId: meta.id, file: meta, removed: false });
-							const appliedPath = this.index.pathById(meta.id);
-							if (appliedPath && appliedPath !== rel) alternatePaths.add(appliedPath);
+							scanIncoming.delete(meta.id);
 							continue;
 						}
-						if (!localFile) {
-							if (existing.dirty) throw new Error("Missing unsent local file: " + rel);
-							// インデックスには記録があるが実体が存在しない
-							// （手動削除・アプリ外操作・古いrootFolderIdからの切替等で
-							// パスが偶然一致した場合を含む）→ スタブを作り直して自己修復する
-							await this.ops.createStub(this.toVault(rel));
-							existing.fileId = meta.id;
-							existing.hydrated = false;
-							existing.hydratedMd5 = undefined;
-							existing.localMd5 = undefined;
-							existing.dirty = false;
-							existing.syncState = "clean";
-							created++;
-						}
-						existing.remoteMd5 = meta.md5Checksum ?? null;
-						existing.remoteModifiedTime = ts(meta.modifiedTime);
-						existing.remoteSize = num(meta.size);
-						existing.tooLarge = num(meta.size) > maxSize;
-						this.index.setFile(rel, existing);
+						await this.applyChange({ fileId: meta.id, file: meta, removed: false });
+						if (!localFile) created++;
 					}
+					scanIncoming.delete(meta.id);
 				} catch (e) {
 					// 1ファイルの失敗で全体を止めない。詳細は集計して最後に通知する
 					failed++;
@@ -1041,8 +1127,7 @@ export class SyncEngine {
 					}
 					console.error("gdsync: failed to create stub", rel, e);
 					this.pendingIssues.add(rel);
-					const incoming = this.index.data.incoming ?? (this.index.data.incoming = []);
-					if (!incoming.some((change) => change.fileId === meta.id)) incoming.push({ fileId: meta.id, file: meta, removed: false });
+					scanIncoming.set(meta.id, { fileId: meta.id, file: meta, removed: false });
 				}
 				if (i % 50 === 0) {
 					this.status.progress(t.creatingStubs(i, remoteFiles.size));
@@ -1050,47 +1135,53 @@ export class SyncEngine {
 				}
 			}
 
-			// リモートに存在しなくなったもの
+			// A missing name/path in a listing is insufficient evidence for deletion.
+			// Preserve IDs and local bytes; only confirmed trashed items can be removed.
+			const unverified: string[] = [];
 			for (const rel of Object.keys(this.index.data.files)) {
 				await this.checkpointUI();
+				checkInventory();
 				if (this.isExcluded(rel)) continue;
-				if (remoteFiles.has(rel) || alternatePaths.has(rel)) continue;
 				const entry = this.index.getFile(rel)!;
-				if (entry.dirty || !entry.fileId) {
-					// ローカル編集/新規はアップロード対象として残す（fileId をクリアして新規作成へ）
-					if (entry.dirty) { entry.fileId = ""; entry.creationId = undefined; }
-					this.index.setFile(rel, entry);
-					continue;
+				if (!entry.fileId || entry.recoveryOnly || remoteIds.has(entry.fileId) || pendingIds.has(entry.fileId)) continue;
+				let confirmedTrashed = false;
+				try { confirmedTrashed = (await this.drive.getMeta(entry.fileId, "id,trashed")).trashed === true; }
+				catch (e) { if (e instanceof NetworkError) throw e; }
+				checkInventory();
+				if (this.index.getFile(rel) !== entry) throw new Error(t.syncLocalChanged(rel));
+				if (confirmedTrashed && !entry.dirty) await this.removeRemoteFileLocally(rel);
+				else {
+					unverified.push(rel);
+					if (entry.dirty) { entry.syncState = "conflict"; this.index.markDirty(); }
 				}
-				await this.removeRemoteFileLocally(rel);
 			}
 			for (const rel of Object.keys(this.index.data.folders)) {
 				await this.checkpointUI();
-				if (remoteFolders.has(rel) || rel === "") continue;
+				checkInventory();
 				const id = this.index.getFolderId(rel);
-				if (!id) continue; // ローカル新規フォルダは残す
-				const { files } = this.index.pathsUnder(rel);
-				if (files.length > 0) continue; // まだ中身がある（dirty残り等）
-				const folder = this.ops.getFolder(this.toVault(rel));
-				if (folder && folder.children.length === 0) {
-					await this.ops.deleteLocal(folder);
-				}
-				this.index.deleteFolder(rel);
+				if (id && rel && !this.isExcluded(rel) && !remoteIds.has(id) && !pendingIds.has(id)) unverified.push(rel);
 			}
 
 			// eager 指定ファイルはスタブのままにせず実体化しておく
 			await this.hydrateEagerFiles();
+			checkInventory();
 
-			this.index.data.rootFolderId = s.rootFolderId;
-			this.index.data.mountBase = this.basePath();
-			this.index.data.changesPageToken = startToken;
-			this.index.data.lastFullScan = Date.now();
+			const before = { rootFolderId: this.index.data.rootFolderId, mountBase: this.index.data.mountBase,
+				changesPageToken: this.index.data.changesPageToken, lastFullScan: this.index.data.lastFullScan,
+				inventoryVersion: this.index.data.inventoryVersion, inventoryFileCount: this.index.data.inventoryFileCount,
+				inventoryUnverified: this.index.data.inventoryUnverified, incoming: this.index.data.incoming,
+				incomingErrors: this.index.data.incomingErrors };
+			Object.assign(this.index.data, { rootFolderId: s.rootFolderId, mountBase: this.basePath(), changesPageToken: startToken,
+				lastFullScan: Date.now(), inventoryVersion: INVENTORY_VERSION, inventoryFileCount: remoteFiles.size, inventoryUnverified: unverified,
+				incoming: [...scanIncoming.values()], incomingErrors: Object.fromEntries(Object.entries(before.incomingErrors ?? {}).filter(([id]) => scanIncoming.has(id))) });
+			if (unverified.length) this.pendingIssues.add("inventory");
 			this.index.markDirty();
-			await this.index.flush();
+			try { await this.index.flush(); }
+			catch (e) { Object.assign(this.index.data, before); this.index.markDirty(); throw e; }
 			this.status.endProgress();
-			if (failed > 0) {
+			if (failed > 0 || unverified.length) {
 				new Notice(
-					t.scanFinishedWithFailures(created, remoteFiles.size, failed, firstError ?? ""),
+					t.scanFinishedWithFailures(created, remoteFiles.size, failed + unverified.length, firstError ?? t.syncInventoryUnverified(unverified.length)),
 					15000
 				);
 			} else {
@@ -1113,7 +1204,7 @@ export class SyncEngine {
 	// ---------------- ハイドレート ----------------
 
 	async onFileOpen(file: TFile): Promise<void> {
-		if (this.paused || this.scanning || this.migrating) return;
+		if (this.paused || this.scanning || this.migrating || this.recoveryRunning) return;
 		this.assertTarget();
 		const rel = this.toRel(file.path);
 		if (rel === null || rel === "") return;
@@ -1223,6 +1314,14 @@ export class SyncEngine {
 			this.trackNewLocalFile(rel);
 			return;
 		}
+		if (entry.recoveryOnly) {
+			entry.revision = (entry.revision ?? 0) + 1;
+			entry.dirty = false;
+			entry.localMd5 = undefined;
+			this.rememberLocal(file, entry);
+			this.index.markDirty();
+			return;
+		}
 		if (!entry.hydrated && entry.fileId) {
 			// An empty stub can emit a modify event without any change to its bytes.
 			if (file.stat.size === 0) return;
@@ -1246,6 +1345,7 @@ export class SyncEngine {
 		if (rel === null || rel === "") return;
 		if (this.isExcluded(rel)) return;
 		if (af instanceof TFolder) {
+			this.structureRevision++;
 			if (this.index.getFolderId(rel) === undefined) {
 				this.index.setFolder(rel, "");
 				if (!this.paused && !this.scanning && !this.syncing) void this.tryEnsureRemoteFolders().catch((e) => this.notifyError(t.syncFailed, e));
@@ -1279,6 +1379,7 @@ export class SyncEngine {
 		if (this.ops.suppressor.consume(af.path)) return;
 		const rel = this.toRel(af.path);
 		if (rel === null || rel === "") return;
+		this.structureRevision++;
 		if (af instanceof TFolder || this.index.getFolderId(rel) !== undefined) {
 			this.dropLocalFolderTree(rel, true);
 		} else {
@@ -1323,6 +1424,7 @@ export class SyncEngine {
 		}
 		// ベースフォルダ自体のリネームは設定へ追従
 		if (oldPath === this.basePath() && af instanceof TFolder) {
+			this.structureRevision++;
 			this.plugin.settings.baseFolder = af.path;
 			this.index.data.mountBase = af.path;
 			this.index.markDirty();
@@ -1331,6 +1433,7 @@ export class SyncEngine {
 		}
 		const oldRel = this.toRel(oldPath);
 		const newRel = this.toRel(af.path);
+		if (oldRel !== null || newRel !== null) this.structureRevision++;
 
 		if (oldRel !== null && oldRel !== "" && newRel !== null && newRel !== "") {
 			// ベース内での移動/リネーム
@@ -1422,10 +1525,18 @@ export class SyncEngine {
 	private async performUpload(rel: string): Promise<boolean> {
 		return this.withLock(rel, async () => {
 			this.assertTarget();
+			if (this.index.data.inventoryVersion !== INVENTORY_VERSION) return true;
 			if (this.isExcluded(rel)) return true;
 			const entry = this.index.getFile(rel);
 			if (!entry || !entry.dirty) return true;
 			if (entry.recoveryOnly) return true;
+			if (entry.fileId && this.index.pathById(entry.fileId) !== rel) {
+				entry.syncState = "conflict";
+				this.index.markDirty();
+				this.pendingIssues.add(rel);
+				this.lastError = t.syncNameCollision(rel);
+				return true;
+			}
 			if (entry.syncState === "conflict") return this.recheckConflict(rel, entry);
 			if (!entry.hydrated) return true; // ガード2: 実体なしは絶対に送らない
 			const file = this.ops.getFile(this.toVault(rel));
@@ -1532,11 +1643,12 @@ export class SyncEngine {
 						}
 					}
 				}
-				// An existing project ledger must never use an unconditional update.
-				if (entry.ledgerMergePending || (rel === WRITING_EX_LEDGER && entry.fileId)) {
+				// An existing file must never overwrite a newer remote revision.
+				if (entry.ledgerMergePending || entry.fileId) {
+					const unavailable = rel === WRITING_EX_LEDGER ? t.syncLedgerVersionUnavailable(rel) : t.syncVersionUnavailable(rel);
 					if (!entry.fileId || !comparedRemoteMd5) {
 						this.pendingIssues.add(rel);
-						this.lastError = t.syncLedgerVersionUnavailable(rel);
+						this.lastError = unavailable;
 						return true;
 					}
 					if (!ifMatch || ifMatch.startsWith("W/")) {
@@ -1545,7 +1657,7 @@ export class SyncEngine {
 						if (!stillCurrent()) return false;
 						if (!version) {
 							this.pendingIssues.add(rel);
-							this.lastError = t.syncLedgerVersionUnavailable(rel);
+							this.lastError = unavailable;
 							return true;
 						}
 						// Never use an ETag from a newer body than the one used for conflict resolution.
@@ -1555,7 +1667,7 @@ export class SyncEngine {
 						}
 						ifMatchV2 = version.etag;
 					}
-					// Recheck this small JSON file immediately before the conditional write.
+					// Recheck bytes even if their stat values were preserved by the editor.
 					if (md5Hex(await this.ops.readBinary(file)) !== localMd5 || !stillCurrent()) return false;
 				}
 				const isNew = !entry.fileId;
@@ -1563,7 +1675,18 @@ export class SyncEngine {
 					? await this.ensureRemoteFolder(parentOf(rel))
 					: undefined;
 				if (parentId) {
-					const matches = await this.drive.findChildrenByName(parentId, file.name);
+					let matches = await this.drive.findChildrenByName(parentId, file.name);
+					if (!matches.length) matches = await this.drive.findChildrenByName(parentId, file.name, true);
+					if (!stillCurrent()) return false;
+					const alias = driveAliasId(file.name);
+					const remoteConflictCopy = / \(remote conflict \d{4}-\d{2}-\d{2} \d{4}-\d+(?:-\d+)?\)(?:\.[^.]*)?$/.test(file.name);
+					if (!matches.length && (alias || remoteConflictCopy)) {
+						const confirmed = alias && await this.hasRemoteAliasOrigin(parentId, file.name);
+						if (!stillCurrent()) return false;
+						this.pendingIssues.add(rel);
+						this.lastError = confirmed ? t.syncAliasUploadBlocked(rel) : t.syncRecoveryCopyBlocked(rel);
+						return true;
+					}
 					if (!stillCurrent()) return false;
 					if (matches.length && !(matches.length === 1 && matches[0].id === entry.creationId)) {
 						const match = matches[0];
@@ -1604,8 +1727,8 @@ export class SyncEngine {
 					data,
 				});
 				if (ifMatchV2 && (res.id !== entry.fileId || res.md5Checksum !== localMd5)) {
-					this.lastError = t.syncLedgerVersionUnavailable(rel);
-					return false; // An uncertain acknowledgement keeps the local ledger dirty.
+					this.lastError = rel === WRITING_EX_LEDGER ? t.syncLedgerVersionUnavailable(rel) : t.syncVersionUnavailable(rel);
+					return false; // An uncertain acknowledgement keeps local content dirty.
 				}
 				// A user may rename/delete the file while the request is in flight.
 				const currentRel = this.toRel(file.path);
@@ -1646,6 +1769,11 @@ export class SyncEngine {
 				ok = true;
 				return true;
 			} catch (e) {
+				if (e instanceof RemoteAliasError) {
+					this.pendingIssues.add(rel);
+					this.lastError = e.message;
+					return true;
+				}
 				if (e instanceof ApiError && e.status === 412) {
 					this.lastError = t.syncChangedDuringUpload(rel);
 					return false;
@@ -1868,7 +1996,8 @@ export class SyncEngine {
 		if (existing) return existing;
 		this.structureRevision++;
 		const parentId = await this.ensureRemoteFolder(parentOf(rel));
-		const matches = await this.drive.findChildrenByName(parentId, baseName(rel));
+		let matches = await this.drive.findChildrenByName(parentId, baseName(rel));
+		if (!matches.length) matches = await this.drive.findChildrenByName(parentId, baseName(rel), true);
 		if (matches.length) {
 			const match = matches[0];
 			if (matches.length !== 1 || match.mimeType !== FOLDER_MIME || !this.canAdopt(rel, match))
@@ -1876,6 +2005,10 @@ export class SyncEngine {
 			this.index.setFolder(rel, match.id);
 			await this.index.flush();
 			return match.id;
+		}
+		if (driveAliasId(baseName(rel))) {
+			const confirmed = await this.hasRemoteAliasOrigin(parentId, baseName(rel));
+			throw new RemoteAliasError(confirmed ? t.syncAliasUploadBlocked(rel) : t.syncRecoveryCopyBlocked(rel));
 		}
 		const ids = this.index.data.folderCreationIds ?? (this.index.data.folderCreationIds = {});
 		if (!ids[rel]) {
@@ -1895,9 +2028,23 @@ export class SyncEngine {
 		return (!known || known === rel) && !this.index.data.pendingOps.some(op => op.fileId === match.id);
 	}
 
+	/** A local alias can outlive its index. Verify its embedded Drive identity before creating another item. */
+	private async hasRemoteAliasOrigin(parentId: string, name: string): Promise<boolean> {
+		const id = driveAliasId(name);
+		if (!id) return false;
+		try {
+			const meta = await this.drive.getMeta(id);
+			return meta.id === id && !meta.trashed && meta.parents?.includes(parentId) === true &&
+				isDriveAlias(name, sanitizeName(meta.name), id);
+		} catch (e) {
+			if (e instanceof ApiError && e.status === 404) return false;
+			throw e;
+		}
+	}
+
 	/** ローカルで作成された未同期フォルダ（id=''）をリモートに作成 */
 	async tryEnsureRemoteFolders(): Promise<void> {
-		if (this.paused) return;
+		if (this.paused || this.index.data.inventoryVersion !== INVENTORY_VERSION) return;
 		const pending = Object.entries(this.index.data.folders)
 			.filter(([, id]) => !id)
 			.map(([p]) => p)
@@ -1907,6 +2054,11 @@ export class SyncEngine {
 			try {
 				await this.ensureRemoteFolder(rel);
 			} catch (e) {
+				if (e instanceof RemoteAliasError) {
+					this.pendingIssues.add(rel);
+					this.lastError = e.message;
+					continue;
+				}
 				throw e;
 			}
 		}
@@ -1915,7 +2067,7 @@ export class SyncEngine {
 	// ---------------- 保留中の構造変更 ----------------
 
 	async flushPendingOps(): Promise<void> {
-		if (this.paused) return;
+		if (this.paused || this.index.data.inventoryVersion !== INVENTORY_VERSION) return;
 		if (this.opsTask) return this.opsTask;
 		const task = this.performPendingOps();
 		this.opsTask = task;
@@ -2032,7 +2184,11 @@ export class SyncEngine {
 			this.checkpoint();
 			this.updateStep(t.syncApplying(++n, changes.length), n === changes.length);
 			try {
+				const previousPath = this.index.pathById(c.fileId);
 				await this.applyChange(c);
+				if (previousPath && this.index.data.inventoryUnverified?.includes(previousPath)) {
+					this.index.data.inventoryUnverified = this.index.data.inventoryUnverified.filter(path => path !== previousPath);
+				}
 				this.index.data.incoming = this.index.data.incoming!.filter((item) => item !== c);
 				delete errors[c.fileId];
 				this.index.markDirty();
@@ -2365,6 +2521,21 @@ export class SyncEngine {
 			entry.tooLarge =
 				num(meta.size) > this.plugin.settings.maxFileSizeMB * 1024 * 1024;
 			this.index.markDirty();
+			if (!this.ops.getFile(this.toVault(rel))) {
+				if (entry.dirty) throw new Error(t.syncMissingUnsent(rel));
+				const revision = entry.revision;
+				await this.ops.createStub(this.toVault(rel));
+				const restored = this.ops.getFile(this.toVault(rel));
+				if (!restored || restored.stat.size !== 0 || this.index.getFile(rel) !== entry ||
+					entry.dirty || entry.revision !== revision) throw new Error(t.syncLocalChanged(rel));
+				entry.hydrated = false;
+				entry.hydratedMd5 = entry.localMd5 = undefined;
+				entry.syncState = "clean";
+				this.rememberLocal(restored, entry);
+				this.index.markDirty();
+				this.status.remoteChange("added");
+				if (!entry.recoveryPending && this.isEager(rel)) await this.hydrateStubRel(rel);
+			}
 			if (entry.recoveryPending) {
 				await this.withLock(rel, async () => {
 					const f = this.ops.getFile(this.toVault(rel));
@@ -2525,6 +2696,38 @@ export class SyncEngine {
 	}
 
 	// ---------------- 同期・キャッシュ管理 ----------------
+	/** Recover missing clean stubs even if Drive has issued no new changes for them. */
+	private async repairMissingLocalEntries(): Promise<void> {
+		const pending = new Set([
+			...this.index.data.pendingOps.map(op => op.fileId),
+			...(this.index.data.incoming ?? []).map(change => change.fileId),
+		]);
+		for (const [rel, entry] of Object.entries(this.index.data.files)) {
+			await this.checkpointUI();
+			if (!entry.fileId || entry.recoveryOnly || pending.has(entry.fileId) || this.isExcluded(rel) || this.ops.getFile(this.toVault(rel))) continue;
+			if (entry.dirty) {
+				this.pendingIssues.add(rel);
+				this.lastError = t.syncMissingUnsent(rel);
+				continue;
+			}
+			try {
+				const meta = await this.drive.getMeta(entry.fileId);
+				const parent = parentOf(rel);
+				const parentId = parent ? this.index.getFolderId(parent) : this.plugin.settings.rootFolderId;
+				const name = sanitizeName(meta.name);
+				if (meta.id !== entry.fileId || meta.trashed || meta.shortcutDetails || meta.mimeType.startsWith(GOOGLE_APPS_PREFIX) ||
+					!parentId || meta.parents?.[0] !== parentId ||
+					!(baseName(rel) === name || baseName(rel) === legacySpacedName(meta.name) || isDriveAlias(baseName(rel), name, meta.id) || legacyDriveAlias(baseName(rel), name)))
+					throw new Error(t.syncInventoryUnverified(1));
+				if (this.index.getFile(rel) !== entry || entry.dirty || this.ops.getFile(this.toVault(rel))) continue;
+				await this.applyChange({ fileId: meta.id, file: meta, removed: false });
+			} catch (e) {
+				if (e instanceof NetworkError || e instanceof SyncPausedError) throw e;
+				this.pendingIssues.add(rel);
+				this.lastError = `${rel}: ${e instanceof Error ? e.message : String(e)}`;
+			}
+		}
+	}
 
 	/**
 	 * Each cycle attempts its current work once; failed retries continue in the queue.
@@ -2557,9 +2760,10 @@ export class SyncEngine {
 			this.checkpoint();
 			await Promise.all(Array.from(this.locks.values()));
 			if (this.opsTask) await this.opsTask;
-			if (!this.index.data.changesPageToken) await this.fullScan(true);
+			if (!this.index.data.changesPageToken || this.index.data.inventoryVersion !== INVENTORY_VERSION ||
+				Date.now() - this.index.data.lastFullScan >= INVENTORY_INTERVAL_MS) await this.fullScan(true);
 			this.checkpoint();
-			if (!this.index.data.changesPageToken) throw new Error(t.syncNotReady);
+			if (!this.index.data.changesPageToken || this.index.data.inventoryVersion !== INVENTORY_VERSION) throw new Error(t.syncNotReady);
 			const prefetch = this.prefetchChanges();
 			await this.reconcileLocal(opts?.fullLocalCheck === true);
 			this.checkpoint();
@@ -2571,6 +2775,7 @@ export class SyncEngine {
 			await this.pullChanges(prefetch);
 			this.checkpoint();
 			if (this.networkFailed) throw new NetworkError(this.lastError);
+			await this.repairMissingLocalEntries();
 			this.setStep(t.syncReadingEmbeds);
 			this.openAttachments.clear();
 			const openNotes: TFile[] = [];
@@ -2621,7 +2826,7 @@ export class SyncEngine {
 			const pending = this.index.dirtyPaths().length;
 			const ops = this.index.data.pendingOps.length + Object.values(this.index.data.folders).filter(id => !id).length;
 			const incoming = this.index.data.incoming?.length ?? 0;
-			const summary = this.status.endSync({ pending, ops, incoming, failed: this.paused || failed || this.pendingIssues.size > 0 });
+			const summary = this.status.endSync({ pending, ops, incoming, failed: this.paused || failed || this.pendingIssues.size > 0 || !!this.index.data.inventoryUnverified?.length });
 			if (opts?.notify) new Notice(
 				`GDSync: ${summary ?? t.syncNoChanges}（${t.syncDuration((duration / 1000).toFixed(1))}）`, 6000);
 		}

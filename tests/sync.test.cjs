@@ -6,7 +6,7 @@ const Module = require('node:module');
 const ts = require('typescript');
 const { webcrypto } = require('node:crypto');
 global.crypto = webcrypto;
-global.window = { localStorage: { getItem: () => 'en' }, setTimeout, clearTimeout, setInterval: () => 1 };
+global.window = { localStorage: { getItem: () => 'en' }, setTimeout: (...args) => { const timer = setTimeout(...args); timer.unref(); return timer; }, clearTimeout, setInterval: () => 1 };
 
 class TFile {
 	constructor(path, text = '') { this.path = path; this.data = bytes(text); this.stat = { mtime: 1, size: this.data.byteLength }; }
@@ -49,11 +49,6 @@ function legacyEmpty(f, rel) {
 		localMd5: 'd41d8cd98f00b204e9800998ecf8427e', localSize: 0 });
 }
 
-function remoteChange(rel = 'a.md', extra = {}) {
-	return { fileId: 'remote-' + rel, removed: false, file: { id: 'remote-' + rel, name: rel,
-		mimeType: 'text/markdown', parents: ['root'], size: '6', md5Checksum: 'remote-hash', ...extra } };
-}
-
 function recoveryDrive(f, contents) {
 	const hash = require('../src/content-md5.ts').md5Hex;
 	const metadata = new Map(Object.entries(contents).map(([rel, data]) => ['id-' + rel, {
@@ -62,9 +57,31 @@ function recoveryDrive(f, contents) {
 	}]));
 	const writes = [];
 	f.drive.getMeta = async id => { if (!metadata.has(id)) throw Error('not found'); return { ...metadata.get(id) }; };
+	f.drive.getConditionalFileVersion = async id => metadata.has(id) ? { etag: '"recovery-version"', md5Checksum: metadata.get(id).md5Checksum } : null;
 	f.drive.download = async id => bytes(contents[id.slice(3)]);
 	for (const name of ['upload', 'trash', 'patchMeta', 'createFolder']) f.drive[name] = async () => { writes.push(name); throw Error('unexpected remote write'); };
 	return { metadata, writes };
+}
+
+function desktopReference(f, rel, content, extra = {}) {
+	const md5 = require('../src/content-md5.ts').md5Hex(bytes(content));
+	f.disk.set('.obsidian/plugins/gdsync/desktop-reference.json', JSON.stringify({ version: 1, rootId: 'root',
+		files: [{ rel, fileId: 'id-' + rel, md5, bytes: bytes(content).byteLength, remoteModifiedTime: '2026-10-20T00:00:00Z', ...extra }] }));
+}
+
+async function duplicateNoteFixture() {
+	const f = await fixture({ 'GDrive/UX UI.md': 'same note', 'GDrive/UX_UI.md': '' });
+	f.track('UX UI.md', { dirty: true, fileId: '', hydratedMd5: undefined });
+	const drive = recoveryDrive(f, { 'UX UI.md': 'same note' });
+	const meta = drive.metadata.get('id-UX UI.md'); meta.name = 'UX/UI.md';
+	f.track('UX_UI.md', { fileId: meta.id, hydrated: false, hydratedMd5: undefined, localSize: 0, remoteMd5: meta.md5Checksum });
+	f.drive.findChildrenByName = async () => [meta];
+	return { f, drive, meta };
+}
+
+function remoteChange(rel = 'a.md', extra = {}) {
+	return { fileId: 'remote-' + rel, removed: false, file: { id: 'remote-' + rel, name: rel,
+		mimeType: 'text/markdown', parents: ['root'], size: '6', md5Checksum: 'remote-hash', ...extra } };
 }
 
 async function fixture(initial = {}, mode = 'subfolder') {
@@ -144,6 +161,8 @@ async function fixture(initial = {}, mode = 'subfolder') {
 	plugin.index.data.rootFolderId = 'root';
 	plugin.index.data.mountBase = plugin.engine.basePath();
 	plugin.index.data.changesPageToken = 'old';
+	plugin.index.data.inventoryVersion = 1;
+	plugin.index.data.lastFullScan = Date.now();
 	const track = (p, overrides = {}) => {
 		const f = files.get(plugin.engine.toVault(p));
 		plugin.index.setFile(p, { fileId: 'id-' + p, hydrated: true, dirty: false, remoteMd5: 'base', hydratedMd5: 'base', remoteSize: f?.stat.size ?? 0,
@@ -452,6 +471,543 @@ test('cooperative MD5 matches Node crypto across padding and yield boundaries', 
 	}
 });
 
+test('bulk Drive recovery backs up both sides, restores empty misregistrations and conflicts without remote writes', async () => {
+	const f = await fixture({ 'GDrive/a.md': '', 'GDrive/b.jpg': 'laptop image' });
+	f.track('a.md', { dirty: true, syncState: 'unknown', hydratedMd5: undefined });
+	f.track('b.jpg', { dirty: true, syncState: 'conflict' });
+	const drive = recoveryDrive(f, { 'a.md': 'desktop note', 'b.jpg': 'desktop image' });
+	const before = JSON.stringify(f.index.data);
+	const plan = await f.engine.inspectPendingRecovery();
+	assert.equal(JSON.stringify(f.index.data), before);
+	assert.equal(plan.rows.filter(r => r.ready).length, 2);
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.md', 'b.jpg']);
+	assert.deepEqual(result.restored, ['a.md', 'b.jpg']); assert.deepEqual(result.skipped, []);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'desktop note');
+	assert.equal(text(f.files.get('GDrive/b.jpg')), 'desktop image');
+	assert.equal(new TextDecoder().decode(f.disk.get(result.backup + '/1.local.bin')), 'laptop image');
+	assert.equal(f.disk.get(result.backup + '/index-before.json'), before);
+	assert.equal(f.index.dirtyPaths().length, 0);
+	assert.equal(f.index.getFile('b.jpg').hydratedMd5, drive.metadata.get('id-b.jpg').md5Checksum);
+	assert.deepEqual(drive.writes, []); f.close();
+});
+
+test('bulk recovery keeps nonempty local content when Drive is empty, and skips unknown identities', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'only surviving content', 'GDrive/new.md': 'new note' });
+	f.track('a.md', { dirty: true, syncState: 'conflict' });
+	f.track('new.md', { dirty: true, fileId: '' });
+	recoveryDrive(f, { 'a.md': '' });
+	const plan = await f.engine.inspectPendingRecovery();
+	assert.equal(plan.rows.every(r => !r.ready), true);
+	assert.match(plan.rows[0].reason, /Drive側は空/);
+	assert.equal(f.index.dirtyPaths().length, 2);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'only surviving content'); f.close();
+});
+
+test('bulk recovery acknowledges matching bytes without rewriting them and retains recovery copies', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'same note', 'GDrive/a (conflict).md': 'older laptop' });
+	f.track('a.md', { dirty: true, syncState: 'conflict', conflictCopy: { rel: 'a (conflict).md', revision: 1 } });
+	f.track('a (conflict).md');
+	recoveryDrive(f, { 'a.md': 'same note' });
+	const stamp = f.files.get('GDrive/a.md').stat.mtime;
+	const plan = await f.engine.inspectPendingRecovery();
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.md']);
+	assert.equal(result.restored.length, 1);
+	assert.equal(f.files.get('GDrive/a.md').stat.mtime, stamp);
+	assert.equal(text(f.files.get('GDrive/a (conflict).md')), 'older laptop'); f.close();
+});
+
+test('bulk recovery rejects edits and changed Drive content after preview while completing independent rows', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'local a', 'GDrive/b.md': 'local b', 'GDrive/c.md': 'local c' });
+	for (const rel of ['a.md', 'b.md', 'c.md']) f.track(rel, { dirty: true, syncState: 'conflict' });
+	const drive = recoveryDrive(f, { 'a.md': 'desktop a', 'b.md': 'desktop b', 'c.md': 'desktop c' });
+	const plan = await f.engine.inspectPendingRecovery();
+	await f.app.vault.modifyBinary(f.files.get('GDrive/a.md'), bytes('new laptop edit'));
+	drive.metadata.get('id-b.md').md5Checksum = 'new remote revision';
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.md', 'b.md', 'c.md']);
+	assert.deepEqual(result.restored, ['c.md']); assert.equal(result.skipped.length, 2);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'new laptop edit');
+	assert.equal(text(f.files.get('GDrive/b.md')), 'local b'); assert.deepEqual(drive.writes, []); f.close();
+});
+
+test('bulk recovery refuses a download whose checksum disagrees with current metadata', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'laptop content' });
+	f.track('a.md', { dirty: true, syncState: 'conflict' });
+	recoveryDrive(f, { 'a.md': 'desktop content' });
+	const plan = await f.engine.inspectPendingRecovery();
+	f.drive.download = async () => bytes('corrupt');
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.md']);
+	assert.equal(result.restored.length, 0); assert.equal(result.skipped.length, 1);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'laptop content'); assert.equal(f.index.getFile('a.md').dirty, true); f.close();
+});
+
+test('failed or unreadable local backups block bulk replacement', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'laptop content' });
+	f.track('a.md', { dirty: true, syncState: 'conflict' });
+	recoveryDrive(f, { 'a.md': 'desktop content' });
+	const plan = await f.engine.inspectPendingRecovery();
+	const readBinary = f.app.vault.adapter.readBinary;
+	f.app.vault.adapter.readBinary = async p => p.endsWith('.local.bin') ? bytes('damaged backup') : readBinary(p);
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.md']);
+	assert.equal(result.restored.length, 0); assert.match(result.skipped[0], /退避内容/);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'laptop content'); f.close();
+});
+
+test('an edit during bulk backup remains dirty and is not overwritten', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'laptop content' });
+	f.track('a.md', { dirty: true, syncState: 'conflict' });
+	recoveryDrive(f, { 'a.md': 'desktop content' });
+	const plan = await f.engine.inspectPendingRecovery();
+	const write = f.app.vault.adapter.write;
+	f.app.vault.adapter.write = async (p, value) => {
+		await write(p, value);
+		if (p.endsWith('/0.json')) await f.app.vault.modifyBinary(f.files.get('GDrive/a.md'), bytes('edit during backup'));
+	};
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.md']);
+	assert.equal(result.restored.length, 0); assert.equal(result.skipped.length, 1);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'edit during backup'); assert.equal(f.index.getFile('a.md').dirty, true); f.close();
+});
+
+test('bulk recovery excludes moved or oversized remote files and protected local paths', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'local', 'GDrive/b.md': 'local', 'GDrive/private/a.md': 'local' });
+	for (const rel of ['a.md', 'b.md', 'private/a.md']) f.track(rel, { dirty: true });
+	f.settings.excludePatterns += '\nprivate/';
+	const drive = recoveryDrive(f, { 'a.md': 'desktop', 'b.md': 'desktop', 'private/a.md': 'desktop' });
+	drive.metadata.get('id-a.md').name = 'renamed.md';
+	drive.metadata.get('id-b.md').size = '999999999';
+	const plan = await f.engine.inspectPendingRecovery();
+	assert.equal(plan.rows.some(r => r.ready), false);
+	assert.equal(f.index.dirtyPaths().length, 3); f.close();
+});
+
+test('bulk recovery refuses concurrent sync, changed targets and pending structure operations', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'local' });
+	f.track('a.md', { dirty: true }); recoveryDrive(f, { 'a.md': 'desktop' });
+	const plan = await f.engine.inspectPendingRecovery();
+	f.engine.syncing = true;
+	await assert.rejects(f.engine.inspectPendingRecovery(), /sync|Fetching/i); f.engine.syncing = false;
+	await assert.rejects(f.engine.restorePendingFromDrive({ ...plan, rootId: 'other' }, ['a.md']), /同期先/);
+	f.index.data.pendingOps.push({ kind: 'trashRemote', fileId: 'other' });
+	await assert.rejects(f.engine.restorePendingFromDrive(plan, ['a.md']), /構造変更/);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'local'); f.close();
+});
+
+test('closing bulk recovery stops before the next file and retains a result report', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'laptop a', 'GDrive/b.md': 'laptop b' });
+	for (const rel of ['a.md', 'b.md']) f.track(rel, { dirty: true, syncState: 'conflict' });
+	recoveryDrive(f, { 'a.md': 'desktop a', 'b.md': 'desktop b' });
+	const plan = await f.engine.inspectPendingRecovery();
+	let progressCalls = 0;
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.md', 'b.md'], () => ++progressCalls < 2);
+	assert.deepEqual(result.restored, ['a.md']);
+	assert.equal(result.skipped.length, 1); assert.match(result.skipped[0], /未処理/);
+	assert.equal(text(f.files.get('GDrive/b.md')), 'laptop b');
+	assert.equal(JSON.parse(f.disk.get(result.backup + '/result.json')).restored.length, 1); f.close();
+});
+
+test('a failed checkpoint after bulk replacement retains unresolved state and both content backups', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'laptop a' });
+	f.track('a.md', { dirty: true, syncState: 'conflict' });
+	recoveryDrive(f, { 'a.md': 'desktop a' });
+	const plan = await f.engine.inspectPendingRecovery();
+	const write = f.app.vault.adapter.write;
+	f.app.vault.adapter.write = async (p, data) => {
+		if (p === '.obsidian/plugins/gdsync/index.json') throw Error('checkpoint disk full');
+		await write(p, data);
+	};
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.md']);
+	assert.equal(result.restored.length, 0); assert.match(result.skipped[0], /checkpoint disk full/);
+	assert.equal(f.index.getFile('a.md').dirty, true); assert.equal(f.index.getFile('a.md').syncState, 'conflict');
+	assert.equal(new TextDecoder().decode(f.disk.get(result.backup + '/0.local.bin')), 'laptop a');
+	assert.equal(new TextDecoder().decode(f.disk.get(result.backup + '/0.drive.bin')), 'desktop a'); f.close();
+});
+
+test('bulk diagnosis verifies live ancestry without creating folders or mutating the index', async () => {
+	const f = await fixture({ 'GDrive/nested/a.md': 'local' });
+	f.track('nested/a.md', { dirty: true, syncState: 'conflict' });
+	recoveryDrive(f, { 'nested/a.md': 'desktop' });
+	const getMeta = f.drive.getMeta;
+	f.drive.getMeta = async id => {
+		if (id === 'folder') return { id, name: 'nested', mimeType: 'application/vnd.google-apps.folder', parents: ['outside-root'] };
+		const meta = await getMeta(id); return { ...meta, parents: ['folder'] };
+	};
+	const before = JSON.stringify(f.index.data);
+	const plan = await f.engine.inspectPendingRecovery();
+	assert.equal(plan.rows[0].ready, false);
+	assert.equal(JSON.stringify(f.index.data), before);
+	f.index.setFolder('nested', 'folder');
+	const beforeKnown = JSON.stringify(f.index.data);
+	const movedPlan = await f.engine.inspectPendingRecovery();
+	assert.equal(movedPlan.rows[0].ready, false);
+	assert.equal(JSON.stringify(f.index.data), beforeKnown); f.close();
+});
+
+test('bulk recovery recognizes a persisted ordinal alias without confusing a different file ID', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'canonical note', 'GDrive/a (1).md': 'old duplicate' });
+	f.track('a.md', { fileId: 'other-canonical' });
+	f.track('a (1).md', { dirty: true, syncState: 'conflict', fileId: 'id-a.md' });
+	recoveryDrive(f, { 'a.md': 'desktop duplicate' });
+	const plan = await f.engine.inspectPendingRecovery();
+	assert.equal(plan.rows[0].ready, true);
+	const result = await f.engine.restorePendingFromDrive(plan, ['a (1).md']);
+	assert.equal(result.restored.length, 1);
+	assert.equal(text(f.files.get('GDrive/a.md')), 'canonical note');
+	assert.equal(text(f.files.get('GDrive/a (1).md')), 'desktop duplicate'); f.close();
+});
+
+test('full scan keeps known duplicate folder IDs even when ID ordering favors the empty folder', async () => {
+	const f = await fixture({ 'GDrive/Photos/a.jpg': 'good image', 'GDrive/Photos (1)/a.jpg': '' });
+	const hash = require('../src/content-md5.ts').md5Hex;
+	f.index.setFolder('Photos', 'z-good-folder');
+	f.index.setFolder('Photos (1)', 'a-empty-folder');
+	f.track('Photos/a.jpg', { fileId: 'good-image', hydratedMd5: hash(bytes('good image')), remoteMd5: hash(bytes('good image')) });
+	f.track('Photos (1)/a.jpg', { fileId: 'empty-image', hydrated: false, hydratedMd5: undefined });
+	f.drive.listAll = async () => [
+		{ id: 'a-empty-folder', name: 'Photos', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
+		{ id: 'z-good-folder', name: 'Photos', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
+		{ id: 'empty-image', name: 'a.jpg', mimeType: 'image/jpeg', parents: ['a-empty-folder'], size: '0', md5Checksum: hash(bytes('')) },
+		{ id: 'good-image', name: 'a.jpg', mimeType: 'image/jpeg', parents: ['z-good-folder'], size: '10', md5Checksum: hash(bytes('good image')) },
+	];
+	await f.engine.fullScan();
+	assert.equal(f.index.getFolderId('Photos'), 'z-good-folder');
+	assert.equal(f.index.getFolderId('Photos (1)'), 'a-empty-folder');
+	assert.equal(f.index.getFile('Photos/a.jpg').fileId, 'good-image');
+	assert.equal(f.index.getFile('Photos/a.jpg').dirty, false);
+	assert.equal(text(f.files.get('GDrive/Photos/a.jpg')), 'good image');
+	assert.equal(f.index.pathById('z-good-folder'), 'Photos'); f.close();
+});
+
+test('a repeated change for a known duplicate folder preserves its ordinal alias', async () => {
+	const f = await fixture({ 'GDrive/Photos/a.md': 'main', 'GDrive/Photos (1)/b.md': 'duplicate' });
+	f.index.setFolder('Photos', 'main-folder'); f.index.setFolder('Photos (1)', 'other-folder');
+	await f.engine.applyChange({ fileId: 'other-folder', file: { id: 'other-folder', name: 'Photos', parents: ['root'], mimeType: 'application/vnd.google-apps.folder' } });
+	assert.equal(f.index.getFolderId('Photos'), 'main-folder');
+	assert.equal(f.index.getFolderId('Photos (1)'), 'other-folder');
+	assert.equal(text(f.files.get('GDrive/Photos (1)/b.md')), 'duplicate'); f.close();
+});
+
+test('a missing previously empty orphan is restored from Drive without discarding possible local edits', async () => {
+	const f = await fixture();
+	f.track('a.jpg', { dirty: true, hydrated: true, hydratedMd5: undefined, revision: 1, syncState: 'unknown', localSize: 0,
+		localMd5: 'd41d8cd98f00b204e9800998ecf8427e' });
+	f.track('edited.jpg', { dirty: true, hydratedMd5: undefined, revision: 2, syncState: 'unknown', localSize: 100 });
+	const drive = recoveryDrive(f, { 'a.jpg': 'desktop image' });
+	const plan = await f.engine.inspectPendingRecovery();
+	assert.equal(plan.rows[0].action, 'restore-missing'); assert.equal(plan.rows[0].ready, true);
+	assert.equal(plan.rows[1].ready, false);
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.jpg']);
+	assert.deepEqual(result.restored, ['a.jpg']);
+	assert.equal(text(f.files.get('GDrive/a.jpg')), 'desktop image');
+	assert.equal(JSON.parse(f.disk.get(result.backup + '/0.json')).localMissing, true);
+	assert.equal(f.index.getFile('a.jpg').dirty, false); assert.deepEqual(drive.writes, []); f.close();
+});
+
+test('a new local file appearing during missing-stub recovery is never overwritten', async () => {
+	const f = await fixture();
+	f.track('a.jpg', { dirty: true, hydratedMd5: undefined, revision: 1, syncState: 'unknown', localSize: 0,
+		localMd5: 'd41d8cd98f00b204e9800998ecf8427e' });
+	recoveryDrive(f, { 'a.jpg': 'desktop image' });
+	const plan = await f.engine.inspectPendingRecovery();
+	const write = f.app.vault.adapter.write;
+	f.app.vault.adapter.write = async (p, value) => { await write(p, value); if (p.endsWith('/0.json')) f.put('GDrive/a.jpg', 'new content'); };
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.jpg']);
+	assert.equal(result.restored.length, 0); assert.equal(text(f.files.get('GDrive/a.jpg')), 'new content'); f.close();
+});
+
+test('a unique same-parent same-content Drive file repairs a missing ID without uploading', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'same note' });
+	f.track('a.md', { dirty: true, fileId: '', hydratedMd5: undefined });
+	const drive = recoveryDrive(f, { 'a.md': 'same note' });
+	f.drive.findChildrenByName = async (parent, name) => { assert.equal(parent, 'root'); assert.equal(name, 'a.md'); return [drive.metadata.get('id-a.md')]; };
+	const plan = await f.engine.inspectPendingRecovery();
+	assert.equal(plan.rows[0].action, 'link-drive');
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.md']);
+	assert.equal(result.restored.length, 1); assert.equal(f.index.getFile('a.md').fileId, 'id-a.md');
+	assert.equal(f.index.pathById('id-a.md'), 'a.md'); assert.deepEqual(drive.writes, []); f.close();
+});
+
+test('unlinked recovery refuses ambiguous matches and IDs already used by another local path', async () => {
+	const f = await fixture({ 'GDrive/a.md': 'same note', 'GDrive/other.md': 'same note' });
+	f.track('a.md', { dirty: true, fileId: '' });
+	const drive = recoveryDrive(f, { 'a.md': 'same note' });
+	f.drive.findChildrenByName = async () => [drive.metadata.get('id-a.md'), { ...drive.metadata.get('id-a.md'), id: 'second' }];
+	assert.equal((await f.engine.inspectPendingRecovery()).rows[0].ready, false);
+	f.track('other.md', { fileId: 'id-a.md' });
+	f.drive.findChildrenByName = async () => [drive.metadata.get('id-a.md')];
+	assert.equal((await f.engine.inspectPendingRecovery()).rows[0].ready, false); assert.deepEqual(drive.writes, []); f.close();
+});
+
+test('a uniquely named but unlinked empty or divergent conflict can be restored with both versions backed up', async () => {
+	const f = await fixture({ 'GDrive/empty.md': '', 'GDrive/different.md': 'local edit' });
+	try {
+		for (const rel of ['empty.md', 'different.md']) f.track(rel, { fileId: '', dirty: true, syncState: 'conflict' });
+		const drive = recoveryDrive(f, { 'empty.md': 'remote empty original', 'different.md': 'remote revision' });
+		f.drive.findChildrenByName = async (_, name) => [...drive.metadata.values()].filter(meta => meta.name === name);
+		const plan = await f.engine.inspectPendingRecovery();
+		assert.ok(plan.rows.every(row => row.ready && row.action === 'link-drive'));
+		const result = await f.engine.restorePendingFromDrive(plan, ['empty.md', 'different.md']);
+		assert.deepEqual(result.restored, ['empty.md', 'different.md']);
+		assert.equal(text(f.files.get('GDrive/empty.md')), 'remote empty original');
+		assert.equal(text(f.files.get('GDrive/different.md')), 'remote revision');
+		assert.equal(new TextDecoder().decode(f.disk.get(result.backup + '/1.local.bin')), 'local edit');
+		assert.equal(f.index.dirtyPaths().length, 0); assert.deepEqual(drive.writes, []);
+	} finally { f.close(); }
+});
+
+test('an unlinked Drive alias is retained locally with its backup and never creates another cloud file', async () => {
+	const alias = 'a (Drive id-a).png';
+	const { md5Hex } = require('../src/content-md5.ts');
+	const f = await fixture({ 'GDrive/a.png': 'original', ['GDrive/' + alias]: 'local edit' });
+	try {
+		const drive = recoveryDrive(f, { 'a.png': 'original' });
+		const meta = drive.metadata.get('id-a.png');
+		meta.id = 'id-a';
+		drive.metadata.set(meta.id, meta);
+		f.drive.download = async () => bytes('original');
+		f.track('a.png', { fileId: meta.id, hydratedMd5: md5Hex(bytes('original')) });
+		f.track(alias, { fileId: '', dirty: true, syncState: 'conflict' });
+		const plan = await f.engine.inspectPendingRecovery();
+		assert.equal(plan.rows[0].action, 'retain-alias');
+		const result = await f.engine.restorePendingFromDrive(plan, [alias]);
+		assert.deepEqual(result.restored, [alias]);
+		assert.equal(f.index.pathById(meta.id), 'a.png');
+		assert.equal(f.index.getFile(alias).recoveryOnly, true);
+		assert.equal(text(f.files.get('GDrive/' + alias)), 'local edit');
+		assert.equal(new TextDecoder().decode(f.disk.get(result.backup + '/0.local.bin')), 'local edit');
+		await f.app.vault.modifyBinary(f.files.get('GDrive/' + alias), bytes('another local edit'));
+		assert.equal(f.index.getFile(alias).dirty, false); assert.deepEqual(drive.writes, []);
+	} finally { f.close(); }
+});
+
+test('restoring empty Drive content requires current desktop evidence and explicit write opt-in', async () => {
+	const f = await fixture({ 'GDrive/a.jpg': 'desktop verified image' });
+	f.track('a.jpg', { dirty: true, syncState: 'conflict' });
+	const contents = { 'a.jpg': '' }; const drive = recoveryDrive(f, contents);
+	desktopReference(f, 'a.jpg', 'desktop verified image');
+	const plan = await f.engine.inspectPendingRecovery();
+	assert.equal(plan.rows[0].action, 'restore-empty-drive'); assert.equal(plan.rows[0].ready, true);
+	await assert.rejects(f.engine.restorePendingFromDrive(plan, ['a.jpg']), /明示選択/);
+	let uploads = 0;
+	f.drive.upload = async p => {
+		uploads++; assert.equal(p.fileId, 'id-a.jpg');
+		assert.equal(p.ifMatchV2, '"recovery-version"');
+		assert.equal(new TextDecoder().decode(f.disk.get([...f.disk.keys()].find(k => k.endsWith('/0.local.bin')))), 'desktop verified image');
+		contents['a.jpg'] = new TextDecoder().decode(p.data);
+		drive.metadata.get('id-a.jpg').size = String(p.data.byteLength);
+		drive.metadata.get('id-a.jpg').md5Checksum = require('../src/content-md5.ts').md5Hex(p.data);
+		return drive.metadata.get('id-a.jpg');
+	};
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.jpg'], undefined, true);
+	assert.equal(uploads, 1); assert.deepEqual(result.restored, ['a.jpg']);
+	assert.equal(f.index.getFile('a.jpg').dirty, false);
+	assert.equal(new TextDecoder().decode(f.disk.get(result.backup + '/0.drive.bin')), ''); f.close();
+});
+
+test('empty-Drive repair refuses a conditional write if the version cannot be verified', async () => {
+	const f = await fixture({ 'GDrive/a.jpg': 'local image' });
+	try {
+		f.track('a.jpg', { dirty: true, syncState: 'conflict' });
+		const drive = recoveryDrive(f, { 'a.jpg': '' }); desktopReference(f, 'a.jpg', 'local image');
+		const plan = await f.engine.inspectPendingRecovery();
+		f.drive.getConditionalFileVersion = async () => ({ etag: '"newer"', md5Checksum: 'changed' });
+		const result = await f.engine.restorePendingFromDrive(plan, ['a.jpg'], undefined, true);
+		assert.equal(result.restored.length, 0); assert.deepEqual(drive.writes, []);
+		assert.equal(f.index.getFile('a.jpg').dirty, true);
+		assert.equal(text(f.files.get('GDrive/a.jpg')), 'local image');
+	} finally { f.close(); }
+});
+
+test('desktop reference mismatches and a nonempty remote cannot enable empty-Drive restoration', async () => {
+	const f = await fixture({ 'GDrive/a.jpg': 'local image' });
+	f.track('a.jpg', { dirty: true, syncState: 'conflict' });
+	recoveryDrive(f, { 'a.jpg': '' });
+	desktopReference(f, 'a.jpg', 'different desktop image');
+	assert.equal((await f.engine.inspectPendingRecovery()).rows[0].ready, false);
+	desktopReference(f, 'a.jpg', 'local image', { fileId: 'other-id' });
+	assert.equal((await f.engine.inspectPendingRecovery()).rows[0].ready, false);
+	desktopReference(f, 'a.jpg', 'local image', { remoteModifiedTime: 'old timestamp' });
+	assert.equal((await f.engine.inspectPendingRecovery()).rows[0].ready, false); f.close();
+});
+
+test('backup verification failure prevents any empty-Drive upload', async () => {
+	const f = await fixture({ 'GDrive/a.jpg': 'local image' });
+	f.track('a.jpg', { dirty: true, syncState: 'conflict' });
+	const drive = recoveryDrive(f, { 'a.jpg': '' }); desktopReference(f, 'a.jpg', 'local image');
+	const plan = await f.engine.inspectPendingRecovery();
+	const read = f.app.vault.adapter.readBinary;
+	f.app.vault.adapter.readBinary = async p => p.endsWith('/0.local.bin') ? bytes('bad backup') : read(p);
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.jpg'], undefined, true);
+	assert.equal(result.restored.length, 0); assert.deepEqual(drive.writes, []); f.close();
+});
+
+test('an uncertain empty-Drive upload is not retried, and a new diagnosis can acknowledge the completed bytes', async () => {
+	const f = await fixture({ 'GDrive/a.jpg': 'local image' });
+	f.track('a.jpg', { dirty: true, syncState: 'conflict' });
+	const contents = { 'a.jpg': '' }; const drive = recoveryDrive(f, contents);
+	desktopReference(f, 'a.jpg', 'local image');
+	const plan = await f.engine.inspectPendingRecovery(); let uploads = 0;
+	f.drive.upload = async p => {
+		uploads++; contents['a.jpg'] = new TextDecoder().decode(p.data);
+		drive.metadata.get('id-a.jpg').size = String(p.data.byteLength);
+		drive.metadata.get('id-a.jpg').md5Checksum = require('../src/content-md5.ts').md5Hex(p.data);
+		throw Error('write response lost');
+	};
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.jpg'], undefined, true);
+	assert.equal(result.restored.length, 0); assert.equal(uploads, 1); assert.equal(f.index.getFile('a.jpg').dirty, true);
+	const next = await f.engine.inspectPendingRecovery(); assert.equal(next.rows[0].action, 'adopt-drive');
+	const acknowledged = await f.engine.restorePendingFromDrive(next, ['a.jpg']);
+	assert.equal(acknowledged.restored.length, 1); assert.equal(uploads, 1); f.close();
+});
+
+test('Drive name matching keeps its query parent-scoped, escaped and paginated', async () => {
+	const { DriveClient } = require('../src/drive-client.ts');
+	const client = new DriveClient({}); const queries = [];
+	client.call = async params => {
+		const query = new URL(params.url).searchParams; queries.push(query);
+		return { json: query.has('pageToken') ? { files: [{ id: 'second' }] } : { files: [{ id: 'first' }], nextPageToken: 'page2' } };
+	};
+	const files = await client.findChildrenByName('folder', "a'b.md");
+	assert.equal(files.length, 2); assert.equal(queries[0].get('q'), "'folder' in parents and name='a\\'b.md' and trashed=false");
+	assert.equal(queries[1].get('pageToken'), 'page2');
+});
+
+test('equivalent timestamp spellings do not incorrectly reject verified desktop evidence', async () => {
+	const f = await fixture({ 'GDrive/a.jpg': 'local image' });
+	f.track('a.jpg', { dirty: true, syncState: 'conflict' });
+	recoveryDrive(f, { 'a.jpg': '' });
+	desktopReference(f, 'a.jpg', 'local image', { remoteModifiedTime: '2026-10-20T00:00:00.000Z' });
+	assert.equal((await f.engine.inspectPendingRecovery()).rows[0].action, 'restore-empty-drive'); f.close();
+});
+
+test('a remote edit during repair preparation prevents the empty-Drive upload', async () => {
+	const f = await fixture({ 'GDrive/a.jpg': 'local image' });
+	f.track('a.jpg', { dirty: true, syncState: 'conflict' });
+	const drive = recoveryDrive(f, { 'a.jpg': '' }); desktopReference(f, 'a.jpg', 'local image');
+	const plan = await f.engine.inspectPendingRecovery();
+	const write = f.app.vault.adapter.write;
+	f.app.vault.adapter.write = async (p, value) => {
+		await write(p, value);
+		if (p.endsWith('.write-started.json')) Object.assign(drive.metadata.get('id-a.jpg'), { size: '7', md5Checksum: 'new-remote-data' });
+	};
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.jpg'], undefined, true);
+	assert.equal(result.restored.length, 0); assert.equal(result.skipped.length, 1);
+	assert.deepEqual(drive.writes, []); assert.equal(text(f.files.get('GDrive/a.jpg')), 'local image'); f.close();
+});
+
+test('repair mode never trusts desktop evidence carried only in a stale or edited plan', async () => {
+	const f = await fixture({ 'GDrive/a.jpg': 'local image' });
+	f.track('a.jpg', { dirty: true, syncState: 'conflict' });
+	const drive = recoveryDrive(f, { 'a.jpg': '' }); desktopReference(f, 'a.jpg', 'local image');
+	const plan = await f.engine.inspectPendingRecovery();
+	f.disk.delete('.obsidian/plugins/gdsync/desktop-reference.json');
+	const result = await f.engine.restorePendingFromDrive(plan, ['a.jpg'], undefined, true);
+	assert.equal(result.restored.length, 0); assert.deepEqual(drive.writes, []); f.close();
+});
+
+test('legacy space substitutions link a Drive slash-name and remain stable through changes and scans', async () => {
+	const f = await fixture({ 'GDrive/UX UI.md': 'same note' });
+	const md5 = require('../src/content-md5.ts').md5Hex(bytes('same note'));
+	f.track('UX UI.md', { dirty: true, fileId: '', hydratedMd5: undefined });
+	const meta = { id: 'raw-slash-name', name: 'UX/UI.md', mimeType: 'text/markdown', parents: ['root'], size: '9', md5Checksum: md5 };
+	const originalGetMeta = f.drive.getMeta;
+	f.drive.getMeta = async id => id === 'root' ? originalGetMeta(id) : { ...meta };
+	f.drive.download = async () => bytes('same note');
+	f.drive.findChildrenByName = async (parent, name, legacy) => { assert.equal(legacy, true); return [meta]; };
+	const plan = await f.engine.inspectPendingRecovery();
+	assert.equal(plan.rows[0].action, 'link-drive');
+	assert.equal((await f.engine.restorePendingFromDrive(plan, ['UX UI.md'])).restored.length, 1);
+	await f.engine.applyChange({ fileId: meta.id, file: meta });
+	f.drive.listAll = async () => [meta]; await f.engine.fullScan();
+	assert.equal(f.index.getFile('UX UI.md').fileId, meta.id);
+	assert.equal(f.index.getFile('UX_UI.md'), undefined);
+	assert.equal(text(f.files.get('GDrive/UX UI.md')), 'same note'); f.close();
+});
+
+test('legacy child lookup remains parent-scoped and filters names after collecting pages', async () => {
+	const { DriveClient } = require('../src/drive-client.ts');
+	const client = new DriveClient({});
+	client.call = async params => {
+		const query = new URL(params.url).searchParams;
+		assert.equal(query.get('q'), "'folder' in parents and trashed=false");
+		return { json: { files: [{ id: 'slash', name: 'UX/UI.md' }, { id: 'unrelated', name: 'elsewhere.md' }] } };
+	};
+	assert.deepEqual((await client.findChildrenByName('folder', 'UX UI.md', true)).map(item => item.id), ['slash']);
+});
+
+test('an unlinked note merges only an unused empty stub while preserving the original note object and bytes', async () => {
+	const { f, drive, meta } = await duplicateNoteFixture(); const original = f.files.get('GDrive/UX UI.md');
+	const plan = await f.engine.inspectPendingRecovery(); assert.equal(plan.rows[0].action, 'merge-stub');
+	const result = await f.engine.restorePendingFromDrive(plan, ['UX UI.md']);
+	assert.deepEqual(result.restored, ['UX UI.md']);
+	assert.equal(f.files.get('GDrive/UX UI.md'), original); assert.equal(text(original), 'same note');
+	assert.equal(f.files.has('GDrive/UX_UI.md'), false); assert.equal(f.index.getFile('UX_UI.md'), undefined);
+	assert.equal(f.index.pathById(meta.id), 'UX UI.md'); assert.equal(f.index.getFile('UX UI.md').dirty, false);
+	assert.equal(f.disk.get(result.backup + '/0.duplicate.bin').byteLength, 0);
+	assert.equal(JSON.parse(f.disk.get(result.backup + '/0.duplicate.json')).entry.fileId, meta.id);
+	assert.deepEqual(drive.writes, []); f.close();
+});
+
+test('a hydrated verified alias can be retained while an empty canonical conflict is restored', async () => {
+	const hash = require('../src/content-md5.ts').md5Hex;
+	const f = await fixture({ 'GDrive/a.md': '', 'GDrive/a (Drive id-a).md': 'remote version' });
+	try {
+		const drive = recoveryDrive(f, { 'a.md': 'remote version' });
+		const meta = drive.metadata.get('id-a.md'); meta.id = 'id-a'; drive.metadata.set(meta.id, meta);
+		f.drive.download = async () => bytes('remote version');
+		f.drive.findChildrenByName = async (_, name) => name === 'a.md' ? [meta] : [];
+		f.track('a.md', { fileId: '', dirty: true, syncState: 'conflict' });
+		f.track('a (Drive id-a).md', { fileId: meta.id, hydratedMd5: hash(bytes('remote version')), remoteMd5: meta.md5Checksum });
+		const plan = await f.engine.inspectPendingRecovery();
+		assert.equal(plan.rows[0].action, 'merge-stub'); assert.equal(plan.rows[0].duplicateStub.retained, true);
+		const result = await f.engine.restorePendingFromDrive(plan, ['a.md']);
+		assert.deepEqual(result.restored, ['a.md']);
+		assert.equal(f.index.pathById(meta.id), 'a.md');
+		assert.equal(f.index.getFile('a (Drive id-a).md').recoveryOnly, true);
+		assert.equal(text(f.files.get('GDrive/a.md')), 'remote version');
+		assert.equal(text(f.files.get('GDrive/a (Drive id-a).md')), 'remote version');
+		assert.equal(new TextDecoder().decode(f.disk.get(result.backup + '/0.duplicate.bin')), 'remote version');
+		assert.deepEqual(drive.writes, []);
+	} finally { f.close(); }
+});
+
+test('a referenced, open or nonempty registered stub cannot be merged', async () => {
+	const { f } = await duplicateNoteFixture();
+	f.app.metadataCache.resolvedLinks = { 'another.md': { 'GDrive/UX_UI.md': 1 } };
+	assert.equal((await f.engine.inspectPendingRecovery()).rows[0].ready, false);
+	f.app.metadataCache.resolvedLinks = {};
+	f.engine.isFileOpenPublic = () => true;
+	assert.equal((await f.engine.inspectPendingRecovery()).rows[0].ready, false);
+	f.engine.isFileOpenPublic = () => false;
+	f.put('GDrive/UX_UI.md', 'other content');
+	assert.equal((await f.engine.inspectPendingRecovery()).rows[0].ready, false); f.close();
+});
+
+test('editing a duplicate stub during backup prevents its removal and preserves both notes', async () => {
+	const { f, drive } = await duplicateNoteFixture();
+	const plan = await f.engine.inspectPendingRecovery(); const write = f.app.vault.adapter.write;
+	f.app.vault.adapter.write = async (p, data) => {
+		await write(p, data);
+		if (p.endsWith('.duplicate.json')) await f.app.vault.modifyBinary(f.files.get('GDrive/UX_UI.md'), bytes('new edit'));
+	};
+	const result = await f.engine.restorePendingFromDrive(plan, ['UX UI.md']);
+	assert.equal(result.restored.length, 0); assert.equal(text(f.files.get('GDrive/UX_UI.md')), 'new edit');
+	assert.equal(text(f.files.get('GDrive/UX UI.md')), 'same note'); assert.deepEqual(drive.writes, []); f.close();
+});
+
+test('a failed merge checkpoint restores both ID bindings and can be safely resumed with the original note intact', async () => {
+	const { f, meta } = await duplicateNoteFixture();
+	const plan = await f.engine.inspectPendingRecovery(); const write = f.app.vault.adapter.write;
+	f.app.vault.adapter.write = async (p, data) => { if (p === '.obsidian/plugins/gdsync/index.json') throw Error('disk full'); await write(p, data); };
+	const result = await f.engine.restorePendingFromDrive(plan, ['UX UI.md']);
+	assert.equal(result.restored.length, 0);
+	assert.equal(f.index.pathById(meta.id), 'UX_UI.md'); assert.equal(f.index.getFile('UX UI.md').fileId, '');
+	assert.equal(text(f.files.get('GDrive/UX UI.md')), 'same note');
+	f.app.vault.adapter.write = write;
+	const retry = await f.engine.inspectPendingRecovery();
+	assert.equal(retry.rows[0].action, 'merge-stub');
+	assert.equal((await f.engine.restorePendingFromDrive(retry, ['UX UI.md'])).restored.length, 1);
+	assert.equal(f.index.pathById(meta.id), 'UX UI.md'); f.close();
+});
+
 test('inactive reasons distinguish desktop settings, initialization, migration and target mismatch', () => {
 	const settings = { ...DEFAULT_SETTINGS, tokens: {}, rootFolderId: 'root' };
 	const index = { rootFolderId: 'root', mountBase: 'GDrive' };
@@ -677,6 +1233,96 @@ test('initial scan includes nested Drive folders and excludes native documents',
 	} finally { f.close(); }
 });
 
+test('upgrade repairs an incomplete index before any upload even when a missing note has no recent changes', async () => {
+	const { md5Hex } = require('../src/content-md5.ts');
+	const rel = '取材メモ/2026/過去の取材メモ.md';
+	const body = 'archived note body';
+	const f = await fixture({ 'local.md': 'existing local note' }, 'vaultRoot');
+	try {
+		f.index.data.inventoryVersion = undefined;
+		f.track('local.md', { dirty: true, fileId: '', hydratedMd5: undefined });
+		const folder = 'application/vnd.google-apps.folder';
+		const remote = { ...remoteChange('過去の取材メモ.md').file, parents: ['year'], size: String(bytes(body).byteLength), md5Checksum: md5Hex(bytes(body)) };
+		const existing = { ...remoteChange('local.md').file, size: String(bytes('existing local note').byteLength), md5Checksum: md5Hex(bytes('existing local note')) };
+		let scans = 0, writes = 0;
+		f.drive.listAll = async (_, __, root) => {
+			assert.equal(root, 'root'); scans++;
+			return [existing, remote, { id: 'notes', name: '取材メモ', parents: ['root'], mimeType: folder },
+				{ id: 'year', name: '2026', parents: ['notes'], mimeType: folder }];
+		};
+		f.drive.download = async () => bytes(body);
+		f.drive.upload = async () => { writes++; throw Error('Unexpected upload'); };
+		await f.engine.performUpload('local.md');
+		assert.equal(writes, 0);
+		await f.engine.syncNow();
+		assert.equal(scans, 1); assert.equal(writes, 0);
+		assert.equal(f.index.getFile('local.md').fileId, existing.id);
+		assert.equal(f.index.getFile(rel).fileId, remote.id);
+		assert.equal(f.index.data.inventoryFileCount, 2);
+		await f.engine.onFileOpen(f.files.get(rel));
+		assert.equal(text(f.files.get(rel)), body);
+		await f.engine.syncNow(); assert.equal(scans, 1);
+	} finally { f.close(); }
+});
+
+test('ordinary synchronization restores a missing clean indexed stub but holds missing unsent content', async () => {
+	const f = await fixture({}, 'vaultRoot');
+	try {
+		const body = 'remote body'; const { md5Hex } = require('../src/content-md5.ts');
+		const meta = { ...remoteChange('missing.md').file, md5Checksum: md5Hex(bytes(body)), size: String(bytes(body).byteLength) };
+		f.track('missing.md', { fileId: meta.id });
+		f.track('unsent.md', { fileId: 'unsent', dirty: true });
+		f.drive.getMeta = async id => { assert.equal(id, meta.id); return meta; };
+		f.drive.download = async () => bytes(body);
+		f.drive.upload = async () => { throw Error('Unexpected upload'); };
+		await f.engine.syncNow();
+		assert.equal(f.index.getFile('missing.md').hydrated, false);
+		assert.ok(f.files.has('missing.md'));
+		assert.equal(f.files.has('unsent.md'), false); assert.equal(f.index.getFile('unsent.md').dirty, true);
+		assert.match(f.engine.getDiagnostics().join('\n'), /unsent\.md.*missing/);
+		await f.engine.onFileOpen(f.files.get('missing.md')); assert.equal(text(f.files.get('missing.md')), body);
+	} finally { f.close(); }
+});
+
+test('a full inventory never detaches a dirty file or deletes clean cached data just because an ID is absent', async () => {
+	const f = await fixture({ 'a.md': 'unsent', 'b.md': 'cached' }, 'vaultRoot');
+	try {
+		f.track('a.md', { dirty: true });
+		f.track('b.md', { hydratedMd5: require('../src/content-md5.ts').md5Hex(bytes('cached')) });
+		f.index.data.inventoryVersion = undefined;
+		f.drive.listAll = async () => [];
+		f.drive.getMeta = async id => id === 'root' ? { id, mimeType: 'application/vnd.google-apps.folder' } : { id, trashed: false };
+		f.drive.upload = async () => { throw Error('Unexpected upload'); };
+		await f.engine.fullScan();
+		assert.deepEqual(f.index.data.inventoryUnverified.sort(), ['a.md', 'b.md']);
+		assert.equal(f.index.getFile('a.md').fileId, 'id-a.md');
+		assert.equal(f.index.getFile('a.md').syncState, 'conflict');
+		assert.equal(f.index.getFile('b.md').fileId, 'id-b.md');
+		assert.equal(text(f.files.get('a.md')), 'unsent'); assert.equal(text(f.files.get('b.md')), 'cached');
+	} finally { f.close(); }
+});
+
+test('Drive inventory visits subtree parent batches and refuses an incomplete search', async () => {
+	const { DriveClient, FOLDER_MIME } = require('../src/drive-client.ts');
+	const client = new DriveClient({}); const queries = [];
+	let incomplete = false;
+	client.call = async p => {
+		const params = new URL(p.url).searchParams; const query = params.get('q'); queries.push(query);
+		assert.ok(params.get('fields').includes('incompleteSearch'));
+		if (incomplete) return { json: { incompleteSearch: true, files: [] } };
+		if (query.includes("'root' in parents")) return { json: { files: [
+			{ id: 'one', name: 'One', mimeType: FOLDER_MIME, parents: ['root'] },
+			{ id: 'hidden', name: '.obsidian', mimeType: FOLDER_MIME, parents: ['root'] },
+		] } };
+		if (query.includes("'one' in parents")) return { json: { files: [{ id: 'two', name: 'Two', mimeType: FOLDER_MIME, parents: ['one'] }] } };
+		assert.ok(query.includes("'two' in parents")); return { json: { files: [remoteChange('nested.md', { parents: ['two'] }).file] } };
+	};
+	assert.equal((await client.listAll(undefined, undefined, 'root')).length, 4);
+	assert.equal(queries.length, 3); assert.ok(queries.every(query => !query.includes("'hidden' in parents")));
+	incomplete = true;
+	await assert.rejects(client.listAll(undefined, undefined, 'root'), /incomplete file inventory/);
+});
+
 test('first sync after folder-only remount scans and adopts identical root files without duplicates', async () => {
 	const { md5Hex } = require('../src/content-md5.ts');
 	const f = await fixture({ 'Notes/a.md': 'correct contents' }); f.index.data.folders.Notes = 'remote-notes';
@@ -695,37 +1341,6 @@ test('first sync after folder-only remount scans and adopts identical root files
 	assert.equal(f.index.data.folders.Notes, 'remote-notes');
 	assert.equal(f.index.getFile('Notes/Native document'), undefined);
 	assert.equal(text(f.files.get('Notes/a.md')), 'correct contents'); f.close();
-});
-
-test('full scan keeps known duplicate folder IDs even when ID ordering favors the empty folder', async () => {
-	const f = await fixture({ 'GDrive/Photos/a.jpg': 'good image', 'GDrive/Photos (1)/a.jpg': '' });
-	const hash = require('../src/content-md5.ts').md5Hex;
-	f.index.setFolder('Photos', 'z-good-folder');
-	f.index.setFolder('Photos (1)', 'a-empty-folder');
-	f.track('Photos/a.jpg', { fileId: 'good-image', hydratedMd5: hash(bytes('good image')), remoteMd5: hash(bytes('good image')) });
-	f.track('Photos (1)/a.jpg', { fileId: 'empty-image', hydrated: false, hydratedMd5: undefined });
-	f.drive.listAll = async () => [
-		{ id: 'a-empty-folder', name: 'Photos', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
-		{ id: 'z-good-folder', name: 'Photos', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] },
-		{ id: 'empty-image', name: 'a.jpg', mimeType: 'image/jpeg', parents: ['a-empty-folder'], size: '0', md5Checksum: hash(bytes('')) },
-		{ id: 'good-image', name: 'a.jpg', mimeType: 'image/jpeg', parents: ['z-good-folder'], size: '10', md5Checksum: hash(bytes('good image')) },
-	];
-	await f.engine.fullScan();
-	assert.equal(f.index.getFolderId('Photos'), 'z-good-folder');
-	assert.equal(f.index.getFolderId('Photos (1)'), 'a-empty-folder');
-	assert.equal(f.index.getFile('Photos/a.jpg').fileId, 'good-image');
-	assert.equal(f.index.getFile('Photos/a.jpg').dirty, false);
-	assert.equal(text(f.files.get('GDrive/Photos/a.jpg')), 'good image');
-	assert.equal(f.index.pathById('z-good-folder'), 'Photos'); f.close();
-});
-
-test('a repeated change for a known duplicate folder preserves its ordinal alias', async () => {
-	const f = await fixture({ 'GDrive/Photos/a.md': 'main', 'GDrive/Photos (1)/b.md': 'duplicate' });
-	f.index.setFolder('Photos', 'main-folder'); f.index.setFolder('Photos (1)', 'other-folder');
-	await f.engine.applyChange({ fileId: 'other-folder', file: { id: 'other-folder', name: 'Photos', parents: ['root'], mimeType: 'application/vnd.google-apps.folder' } });
-	assert.equal(f.index.getFolderId('Photos'), 'main-folder');
-	assert.equal(f.index.getFolderId('Photos (1)'), 'other-folder');
-	assert.equal(text(f.files.get('GDrive/Photos (1)/b.md')), 'duplicate'); f.close();
 });
 
 test('root and subfolder paths reject traversal; connection codes do not remount existing targets', () => {
@@ -1016,7 +1631,7 @@ test('Markdown versions differing only in BOM and line endings do not create con
 	} finally { f.close(); }
 });
 
-for (const [platform, isMobile] of [['Windows', false], ['Android', true]]) test(`${platform}: Writing Ex additions are merged and uploaded with a Drive revision guard`, async () => {
+test('Writing Ex additions on both devices are merged and uploaded with a Drive revision guard', async () => {
 	const { md5Hex } = require('../src/content-md5.ts');
 	const { WRITING_EX_LEDGER } = require('../src/writing-ex-ledger.ts');
 	const path = 'GDrive/' + WRITING_EX_LEDGER;
@@ -1024,9 +1639,6 @@ for (const [platform, isMobile] of [['Windows', false], ['Android', true]]) test
 	const make = ids => JSON.stringify({ version: 2, projects: ids.map(project), serials: [], deletedProjects: [], deletedSerials: [] });
 	const base = make(['shared']);
 	const f = await fixture({ [path]: base });
-	obsidian.Plugin = class {}; obsidian.Modal = class {}; obsidian.FuzzySuggestModal = class {}; obsidian.PluginSettingTab = class {};
-	const Plugin = require('../src/main.ts').default;
-	const previousPlatform = { ...obsidian.Platform };
 	const baseHash = md5Hex(bytes(base));
 	const e = f.track(WRITING_EX_LEDGER, { syncState: 'clean', hydratedMd5: baseHash, remoteMd5: baseHash, localMd5: baseHash });
 	let remote = base;
@@ -1040,12 +1652,6 @@ for (const [platform, isMobile] of [['Windows', false], ['Android', true]]) test
 		return { id: request.fileId, size: String(remote.length), md5Checksum: md5Hex(request.data) };
 	};
 	try {
-		obsidian.Platform.isMobile = isMobile;
-		obsidian.Platform.isAndroidApp = isMobile;
-		f.plugin.isActive = Plugin.prototype.isActive.bind(f.plugin);
-		// Updating on a Drive for Desktop vault does not activate a second sync engine.
-		assert.equal(f.plugin.isActive(), isMobile);
-		f.settings.enableOnDesktop = !isMobile;
 		await f.engine.syncNow();
 		assert.equal(e.ledgerBase, base);
 		f.put(path, make(['shared', 'laptop']));
@@ -1063,7 +1669,7 @@ for (const [platform, isMobile] of [['Windows', false], ['Android', true]]) test
 		assert.equal(text(f.files.get(path)), remote);
 		assert.equal(e.dirty, false);
 		assert.equal(f.index.dirtyPaths().length, 0);
-	} finally { obsidian.Platform = previousPlatform; f.close(); }
+	} finally { f.close(); }
 });
 
 test('Writing Ex merges and uploads with a v2 conditional version when v3 supplies no ETag', async (ctx) => {
@@ -1264,6 +1870,77 @@ test('different or ambiguous same-name files stay pending with a diagnostic acro
 	f.close();
 });
 
+test('a legacy sanitized local filename is matched without creating another Drive object', async () => {
+	const f = await fixture({ 'GDrive/UX UI.md': 'same note' });
+	try {
+		const entry = f.track('UX UI.md', { dirty: true, fileId: '' });
+		const drive = recoveryDrive(f, { 'UX UI.md': 'same note' });
+		const remote = drive.metadata.get('id-UX UI.md'); remote.name = 'UX/UI.md';
+		f.drive.findChildrenByName = async (_, __, includeLegacy) => includeLegacy ? [remote] : [];
+		await f.engine.performUpload('UX UI.md');
+		assert.equal(entry.fileId, remote.id); assert.equal(entry.dirty, false); assert.deepEqual(drive.writes, []);
+	} finally { f.close(); }
+});
+
+test('aliases with lost index identities cannot be uploaded as duplicate or empty Drive files', async () => {
+	const { md5Hex } = require('../src/content-md5.ts');
+	const originals = ['a', 'b', 'c'].map(name => ({ id: 'remote-' + name, name: name + '.png',
+		mimeType: 'image/png', parents: ['root'], size: '8', md5Checksum: md5Hex(bytes('original')) }));
+	const aliasContents = { 'a (Drive remote-a).png': 'original', 'b (Drive remote-b).png': '',
+		'c (Drive remote-c) (1).png': 'edited locally' };
+	const f = await fixture({ 'a.png': 'original', 'b.png': 'original', 'c.png': 'original', ...aliasContents }, 'vaultRoot');
+	try {
+		f.index.data.changesPageToken = null;
+		f.drive.listAll = async () => originals;
+		f.drive.findChildrenByName = async (parent, name) => originals.filter(item => item.parents[0] === parent && item.name === name);
+		f.drive.getMeta = async id => originals.find(item => item.id === id) ?? { id, mimeType: 'application/vnd.google-apps.folder' };
+		let writes = 0;
+		f.drive.upload = async () => { writes++; throw Error('Unexpected duplicate upload'); };
+		await f.engine.syncNow();
+		assert.equal(writes, 0);
+		for (const [name, content] of Object.entries(aliasContents)) {
+			assert.equal(text(f.files.get(name)), content);
+			assert.equal(f.index.getFile(name).dirty, true);
+			assert.equal(f.index.getFile(name).fileId, '');
+		}
+		for (const original of originals) assert.equal(f.index.getFile(original.name).fileId, original.id);
+		assert.match(f.engine.getDiagnostics().join('\n'), /duplicate creation is paused/);
+	} finally { f.close(); }
+});
+
+test('a stale alias and a generated remote recovery copy cannot become new uploads after index loss', async () => {
+	const f = await fixture({ 'GDrive/a (Drive old-id).png': '', 'GDrive/a (remote conflict 2026-12-23 0953-123456789).md': 'saved remote text' });
+	try {
+		const { ApiError } = require('../src/drive-client.ts');
+		for (const rel of ['a (Drive old-id).png', 'a (remote conflict 2026-12-23 0953-123456789).md']) f.track(rel, { fileId: '', dirty: true });
+		f.drive.getMeta = async () => { throw new ApiError(404, 'origin unavailable'); };
+		let writes = 0; f.drive.upload = async () => { writes++; throw Error('Unexpected upload'); };
+		await f.engine.syncNow();
+		assert.equal(writes, 0);
+		assert.equal(f.index.dirtyPaths().length, 2);
+		assert.match(f.engine.getDiagnostics().join('\n'), /recovery copy.*duplicate creation is paused/);
+	} finally { f.close(); }
+});
+
+test('an orphaned folder alias cannot create another Drive folder when its original exists', async () => {
+	const f = await fixture({ 'Photos (Drive remote-folder)/photo.png': 'local photo', 'ordinary.png': 'normal upload' }, 'vaultRoot');
+	try {
+		f.drive.getMeta = async id => ({ id, name: 'Photos', mimeType: 'application/vnd.google-apps.folder', parents: ['root'] });
+		f.drive.createFolder = async () => { throw Error('Unexpected duplicate folder'); };
+		await assert.rejects(f.engine.ensureRemoteFolder('Photos (Drive remote-folder)'), /duplicate creation is paused/);
+		assert.equal(f.index.getFolderId('Photos (Drive remote-folder)'), undefined);
+		f.index.setFolder('Photos (Drive remote-folder)', '');
+		f.drive.listChanges = async () => ({ changes: [remoteChange('incoming.png')], newStartPageToken: 'next' });
+		const uploaded = [];
+		f.drive.upload = async p => { uploaded.push(p.name); return { id: p.creationId, size: String(p.data.byteLength) }; };
+		await f.engine.syncNow();
+		assert.deepEqual(uploaded, ['ordinary.png']);
+		assert.ok(f.files.has('incoming.png'));
+		assert.equal(text(f.files.get('Photos (Drive remote-folder)/photo.png')), 'local photo');
+		assert.equal(f.index.getFile('Photos (Drive remote-folder)/photo.png').dirty, true);
+	} finally { f.close(); }
+});
+
 test('an intervening remote update causes a conditional upload to retry and converge', async () => {
 	const f = await fixture({ 'GDrive/a.jpg': 'edited' });
 	const entry = f.track('a.jpg', { dirty: true });
@@ -1283,6 +1960,25 @@ test('an intervening remote update causes a conditional upload to retry and conv
 	assert.equal(entry.dirty, false);
 	assert.equal(writes, 1);
 	f.close();
+});
+
+test('an ordinary existing file uses a verified v2 version instead of an unconditional upload', async () => {
+	const f = await fixture({ 'GDrive/a.jpg': 'local edit' });
+	try {
+		const entry = f.track('a.jpg', { dirty: true, hydratedMd5: 'base' });
+		f.drive.getMeta = async () => ({ md5Checksum: 'base' });
+		let writes = 0;
+		f.drive.upload = async p => {
+			writes++;
+			assert.equal(p.ifMatchV2, '"valid"');
+			return { id: entry.fileId, md5Checksum: require('../src/content-md5.ts').md5Hex(p.data), size: String(p.data.byteLength) };
+		};
+		await f.engine.performUpload('a.jpg'); assert.equal(writes, 0); assert.equal(entry.dirty, true);
+		f.drive.getConditionalFileVersion = async () => ({ etag: '"newer"', md5Checksum: 'changed' });
+		await f.engine.performUpload('a.jpg'); assert.equal(writes, 0); assert.equal(entry.dirty, true);
+		f.drive.getConditionalFileVersion = async () => ({ etag: '"valid"', md5Checksum: 'base' });
+		await f.engine.performUpload('a.jpg'); assert.equal(writes, 1); assert.equal(entry.dirty, false);
+	} finally { f.close(); }
 });
 
 test('remote-only changes retain the pending edit on download failure and baseline the bytes received on retry', async () => {
@@ -1451,7 +2147,7 @@ test('clear settles pending drains without executing cancelled work', async () =
 
 test('a rename during upload cannot resurrect the old index path', async () => {
 	const f = await fixture({ 'GDrive/a.md': 'note' }); f.track('a.md', { dirty: true });
-	f.drive.getMeta = async () => ({ md5Checksum: 'base' });
+	f.drive.getMeta = async () => ({ md5Checksum: 'base', etag: '"base"' });
 	f.drive.upload = async () => { await f.app.vault.rename(f.files.get('GDrive/a.md'), 'GDrive/b.md'); return { id: 'id-a.md', md5Checksum: 'sent' }; };
 	await f.engine.performUpload('a.md');
 	assert.equal(f.index.getFile('a.md'), undefined); assert.equal(f.index.getFile('b.md').fileId, 'id-a.md');
@@ -1576,7 +2272,7 @@ test('a note waits for metadata for its latest edit before checking attachments'
 	const { invalidateLinkCache, recordParsedText } = require('../src/attachment-links.ts');
 	const file = f.files.get('GDrive/a.md'); invalidateLinkCache(file);
 	let sends = 0;
-	f.drive.getMeta = async () => ({ md5Checksum: 'base' });
+	f.drive.getMeta = async () => ({ md5Checksum: 'base', etag: '"base"' });
 	f.drive.upload = async () => { sends++; return { id: 'id-a.md', md5Checksum: 'uploaded' }; };
 	assert.equal(await f.engine.performUpload('a.md'), false); assert.equal(sends, 0);
 	recordParsedText(file, 'new text'); await f.engine.performUpload('a.md'); assert.equal(sends, 1); f.close();
@@ -1713,12 +2409,12 @@ test('pause during an upload keeps relocation blocked until its result is acknow
 	const f = await fixture({ 'GDrive/a.txt': 'mine' });
 	f.track('a.txt', { dirty: true });
 	const writing = deferred(), entered = deferred();
-	f.drive.getMeta = async () => ({ md5Checksum: 'base' });
+	f.drive.getMeta = async () => ({ md5Checksum: 'base', etag: '"base"' });
 	f.drive.upload = async () => { entered.resolve(); return writing.promise; };
 	const cycle = f.engine.syncNow(); await entered.promise;
 	await f.engine.setPaused(true); await cycle;
 	assert.equal(f.engine.isBusy(), true);
-	assert.equal(f.engine.canChangeTarget(), false);
+	assert.match(f.engine.mountChangeBlockReason('vaultRoot', ''), /already running/i);
 	writing.resolve({ id: 'id-a.txt', md5Checksum: require('../src/content-md5.ts').md5Hex(bytes('mine')), size: '4' });
 	await tick();
 	assert.equal(f.engine.isBusy(), false);
@@ -1811,6 +2507,7 @@ test('root rebuild waits for an in-flight write to settle before resetting its i
  const f = await fixture({ 'GDrive/a.md': 'local' });
  f.track('a.md', { dirty: true });
  const started = deferred(), finish = deferred();
+	f.drive.getMeta = async () => ({ md5Checksum: 'base', etag: '"base"' });
  f.drive.upload = async p => { started.resolve(); await finish.promise; return { id: p.fileId, md5Checksum: 'new', size: String(p.data.byteLength) }; };
  f.engine.queue.schedule('a.md', true);
  await started.promise;

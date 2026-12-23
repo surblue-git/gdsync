@@ -20,7 +20,7 @@ Existing community plugins (e.g. *Google Drive Sync*, *Remotely Save*) replicate
 - **Account required:** a Google account and your **own** Google Cloud OAuth client (free). GDSync ships no developer credentials; you authenticate against your own Google Cloud project.
 - **Network:** the plugin talks only to Google endpoints — `accounts.google.com`, `oauth2.googleapis.com`, and `www.googleapis.com` (Drive API). There is no third-party server and no telemetry.
 - **Scope:** GDSync requests the full `https://www.googleapis.com/auth/drive` scope. The narrower `drive.file` scope is not sufficient because the plugin must read files created by other apps (e.g. Google Drive for Desktop). Because it is your own OAuth client, only your account can use it.
-- **Full-Drive listing:** to build the mirror index, the plugin lists file *metadata* (names, IDs, checksums) of your My Drive. File *content* is downloaded only for files you open, inside the selected folder.
+- **Folder inventory:** to build the mirror index, the plugin lists file *metadata* (names, IDs, checksums) within the selected Drive folder and its descendants. File *content* is downloaded on access or for explicitly configured eager synchronization and recovery.
 - **Credential storage:** the OAuth client ID/secret and tokens are stored **unencrypted** in the plugin's `data.json` inside your vault, like most sync plugins. Do not share your vault's `.obsidian` folder, and use a dedicated Google Cloud project so the credentials cannot affect anything else.
 - **Clipboard:** written to exactly once, when you click *Copy code* to move your sign-in to another device. The plugin never reads the clipboard. The connection code contains your tokens — treat it like a password and delete it from wherever you sent it after use.
 - **Local port:** during desktop sign-in the plugin briefly listens on `127.0.0.1:42813` (loopback only, never exposed to the network) to receive the OAuth redirect, then closes it.
@@ -100,6 +100,8 @@ Migration backs up local contents under `<config>/plugins/gdsync/migration-backu
 Use **Check attachment links** to find missing, out-of-scope, or unsent attachments; notes whose content has not been downloaded are reported as unchecked. New attachments are sent before referring notes. Local edits made during network requests remain pending.
 
 Live activity and manual completion summaries remain available. Completion refers to this device and Drive, not delivery to every other device. Unsent files, structure operations and unapplied incoming changes produce a pending summary instead of success. Failed incoming changes are persisted for retry; reserved Drive IDs prevent duplicate creation after a lost response. Checkpoints preserve the sync index across interrupted writes.
+
+The first synchronization after updating to 0.9.15 inventories the selected Drive folder again, restores missing registrations, and saves the previous index under `inventory-backup/`. Periodic inventories and the manual full scan also check for omissions. The recovery screen diagnoses pending files, backs up both versions and the index under `recovery-backup/`, and requires individual selection for divergent content. Updates to existing Drive files use a verified revision.
 
 Connection codes no longer replace an existing target or local mount layout. Resetting the index resets the change cursor while retaining stub identities and content baselines.
 
